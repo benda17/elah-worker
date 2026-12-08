@@ -3,5 +3,18 @@
   "version": "0.1.0",
   "private": true,
   "description": "Puts the ELAH gate and site script in front of any website, with no code on the site.",
-  "type": "module"
+  "type": "module",
+  "cloudflare": {
+    "bindings": {
+      "ELAH_SITE_ID": {
+        "description": "Your site id, shown on your website's page in the APACT dashboard."
+      },
+      "ELAH_GATE_URL": {
+        "description": "The ELAH gate. Leave as is unless ELAH tells you otherwise."
+      },
+      "ELAH_PROXY_KEY": {
+        "description": "Your site's proxy key (elahpk_...), shown on your website's page in the APACT dashboard. It is a secret."
+      }
+    }
+  }
 }

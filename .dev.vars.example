@@ -1,0 +1,2 @@
+# The secret ELAH asks for when you deploy. Your site's page in the APACT dashboard shows it (elahpk_...).
+ELAH_PROXY_KEY=elahpk_your-proxy-key
