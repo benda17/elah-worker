@@ -1,0 +1,7 @@
+{
+  "name": "elah-cloudflare-worker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Puts the ELAH gate and site script in front of any website, with no code on the site.",
+  "type": "module"
+}

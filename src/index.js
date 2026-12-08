@@ -1,0 +1,1481 @@
+// ELAH for Cloudflare: puts the ELAH gate and site script in front of a website, with no code on the site.
+//
+// 1. /elah/* is passed through to the ELAH gate, so the gate is served under the site's own address.
+// 2. Every other request goes to the site unchanged. HTML pages get the ELAH site script before </body>,
+//    and, if configured, decision buttons get a data-elah-decision mark.
+//
+// 3. Optional, the owner's agent policy at the edge (TDD 26): at the decision points you list, the Worker
+//    verifies ELAH's signed signals and acts on the recommendation (allow, screen or confirm); agent-only forks
+//    and the ad-free compact view are applied to agent-like visitors only.
+//
+// 4. The owner's entrance rules (set in ELAH Monitor's Controls): an AI agent family the owner blocked gets a 403
+//    on every request. Agents that name themselves (user agent, Web Bot Auth) are stopped at their first request;
+//    an agent posing as a browser once ELAH's signed signals name it (its page marker, a known fleet's browser
+//    fingerprint) or call it an agent ("other"). Search engines never are: a visitor that would be blocked but says
+//    it is one is let in when Cloudflare or DNS proves it (provenCrawler); the name alone proves nothing.
+//
+// It fails open: if the gate can't be reached, the site keeps working and only /elah/* answers 503.
+//
+// Settings (Worker variables):
+//   ELAH_GATE_URL         the gate, e.g. https://gate.elahsecurity.com
+//   ELAH_SITE_ID          the site id ELAH gave you
+//   ELAH_PROXY_KEY        the proxy key ELAH gave you for this site (a secret: add it as an encrypted variable)
+//   ELAH_DECISIONS        optional JSON map of decision name -> CSS selector,
+//                         e.g. {"pay": "form[action*=checkout] button[type=submit]"}
+//   ELAH_GATE_TIMEOUT_MS  optional, how long to wait for the gate (default 10000)
+//   ELAH_ENFORCE          optional, "1" to act on ELAH's recommendation at ELAH_POINTS (needs ELAH_WORKER_SECRET)
+//   ELAH_POINTS           JSON map of decision name -> "METHOD /path" (a trailing * matches the rest),
+//                         e.g. {"pay": "POST /checkout*", "export_data": "GET /account/export"}
+//   ELAH_MONITOR_KEY      optional, a site key from ELAH Monitor > Sites (a secret): with it the Worker tells Monitor about
+//                         blocked agents and a sample of allowed ones (edge.request events); without it, nothing is sent
+//   ELAH_MONITOR_URL      optional, default https://monitor.elahsecurity.com
+//   ELAH_MONITOR_SAMPLE   optional, report 1 in N allowed agent requests (default 10; 1 = all, 0 = none). Blocks are always reported
+//   ELAH_ENTRANCE_MODE    optional, "report" to watch first: a blocked agent family is let in, and the page it gets says so
+//                         in the response header x-elah-entrance: would-block. Anything else (or unset) blocks. Remove it to
+//                         turn blocking on. Only the entrance rules; decision points follow ELAH_ENFORCE
+//   ELAH_ENTRANCE_RULES   optional, JSON: how a blocked agent family is turned away (429, 402, delay, the confirm page) and on
+//                         which routes, plus the families to block until the first list arrives. Unset: the 403 page.
+//                         The format is described at "How a blocked agent is turned away" below; the site page writes it for you
+//   ELAH_FAIL_CLOSED      optional, the decision points (names from ELAH_POINTS, a JSON list or comma-separated) that
+//                         close while ELAH can't screen: a visitor ELAH would send to the screening gets a 503 "try
+//                         again shortly" there instead of going on. Default: none, every point fails open (checkout
+//                         never breaks). For steps where an outage is better than an open door (delete account, API keys).
+//   ELAH_WORKER_SECRET    a long random string; signs the cookie that says a visitor passed the screening
+//   ELAH_CONFIRM_URL      optional, where to send a visitor whose user must confirm (default: a built-in page)
+//   ELAH_AGENT_FORKS      optional JSON map of fork -> CSS selector, applied to agent-like visitors only:
+//                         {"consent": "input[name=newsletter]"} pre-ticks that box (a pre-ticked consent fork)
+//   ELAH_AGENT_VIEW       optional, "compact" removes [data-elah=ad] elements for agent-like visitors (the owner's
+//                         policy in ELAH's signals can also ask for it)
+//
+// One file with no imports, so it can be pasted into the Cloudflare dashboard's code editor.
+// The same proxy exists in the Node kit (integrations/node/next.js) and in Naviyahu's elah_proxy
+// (testing-environment/hotel-booking/app.py); keep the three in step.
+
+// ---- Settings ------------------------------------------------------------------------------------
+
+export const PREFIX = "/elah";
+// This Worker's version, told to the gate (x-elah-worker) so ELAH Monitor can say what the site enforces.
+// 2: entrance rules. 3: search engines proven, decision points matched however the address is written.
+// 4: a pass says who passed and when it ends. 5: a decision point never depends on ELAH being up.
+// 8: reports agent hits to ELAH Monitor (edge.request, only when ELAH_MONITOR_KEY is set).
+// 9: ELAH_ENTRANCE_MODE=report lets a blocked family in and marks the response (x-elah-entrance: would-block).
+// 9: names the gate adds to a built-in family (GET /v1/access "families") are merged in, block-only (cleanFamilies).
+// 10: ELAH_ENTRANCE_RULES (graduated answers, per-route rules, a cold-start fallback); the install line says ";mode=report" while
+//     watching; the list is refreshed in the background once stale; a delayed request carries x-elah-entrance: delayed.
+export const WORKER_VERSION = 10;
+export const GATE_COOKIES = ["elah_gate", "elah_obs"];
+// The only visitor headers the gate gets, besides the x-elah-* ones below (same as Naviyahu's elah_proxy).
+// Signature headers carry a signed agent's identity (Web Bot Auth); the gate verifies them.
+const FORWARDED_HEADERS = ["user-agent", "accept", "accept-language", "content-type", "signature", "signature-input", "signature-agent"];
+// The only gate response headers the visitor gets (set-cookie and location are handled separately).
+const RETURNED_HEADERS = ["content-type", "cache-control", "content-security-policy", "x-frame-options", "x-content-type-options", "referrer-policy"];
+const DEFAULT_TIMEOUT_MS = 10000;
+// Cloudflare Bot Management scores 1-99; under this is "likely automated".
+const AUTOMATED_BELOW = 30;
+const UNAVAILABLE = "The screening is unavailable right now. Try again shortly.";
+
+// The owner's policy at the edge.
+export const RETURN_PATH = "/elah/return";   // where the gate sends a screened visitor back
+const SIGNALS_COOKIE = "elah_signals";       // the gate's signed signals (set by the gate through /elah)
+const SCREENED_COOKIE = "elah_screened";     // signed by the Worker: this visitor passed the screening
+const NONCE_COOKIE = "elah_nonce";           // the one-time nonce of a screening round trip
+const NONCE_SECONDS = 1800;
+const SCREENED_SECONDS = 3600;
+const BARE_PASS_SECONDS = 300;               // how long a person's pass counts for a visitor without signals
+const GATE_UP_MS = 10_000;                   // how long "the gate can screen this site" is believed
+const GATE_DOWN_MS = 30_000;                 // how long "it can't" is, before it is asked again
+const GATE_CHECK_TIMEOUT_MS = 3000;
+const KEYS_CACHE_MS = 600_000;               // how long the gate's public keys are reused
+const KEYS_RETRY_MS = 5000;                  // how soon to retry when the gate couldn't be reached
+const KEYS_STALE_RETRY_MS = 30_000;          // the same, when there are older keys to go on with
+const KEYS_STALE_TIMEOUT_MS = 1000;
+const KEYS_KEPT_MS = 86_400_000;             // how long keys are used without a newer answer
+const KEYS_TIMEOUT_MS = 5000;
+const REPORT_TYP = "elah-gate+jwt";
+// The same default policy and rules as the Node kit's check() (integrations/node/index.js) and the Python
+// client's (elah-gate/elah_gate/client.py); keep them in sync.
+const HIGH_RISK = ["pay", "delete_workspace", "export_data", "create_api_key", "change_account", "accept_terms"];
+const DEFAULT_POLICY = {
+  capabilities: { browse: "allow", account: "confirm", data_sharing: "confirm", pay: "confirm" },
+  points: { pay: "pay", delete_workspace: "account", export_data: "data_sharing", create_api_key: "account",
+            change_account: "account", accept_terms: "account" },
+};
+
+export default {
+  /**
+   * Every request to the site: /elah/* goes to the gate, everything else to the site.
+   * @param {Request} request
+   * @param {object} env the Worker variables listed at the top of this file
+   * @param {ExecutionContext} [ctx]
+   */
+  async fetch(request, env, ctx) {
+    // If anything here throws, Cloudflare sends the request to the site as if the Worker weren't there.
+    ctx?.passThroughOnException?.();
+    const url = new URL(request.url);
+    // The order matters: /elah/return is under /elah but is the Worker's own; decision points are checked
+    // before the request reaches the site.
+    if (url.pathname === RETURN_PATH) return screenedReturn(request, url, env);
+    if (url.pathname === PREFIX || url.pathname.startsWith(PREFIX + "/")) {
+      return toGate(request, url, env);
+    }
+    let blocked = await entrance(request, env, ctx);
+    // Delay: the owner chose to slow this family down rather than turn it away. In report-only nothing waits.
+    const slow = blocked ? delayed.get(blocked) : undefined;
+    // Report-only: the owner is watching before blocking. What would have been blocked goes on, marked, and is
+    // reported as an allowed request (the only entrance value Monitor knows for a request that was let in).
+    const wouldBlock = Boolean(blocked) && reportOnly(env);
+    let reported = false;
+    let waited = false;
+    if (slow !== undefined && !wouldBlock) {
+      await sleep(slow);
+      waited = true;
+      if (env?.ELAH_MONITOR_KEY) report(ctx, env, request, blockedHit.get(blocked), "allowed", sampleOne(env));
+      reported = true;
+      blocked = null;
+    }
+    if (blocked && !wouldBlock) {
+      report(ctx, env, request, blockedHit.get(blocked), "blocked");
+      return blocked;
+    }
+    // An agent let in is reported on a sample (ELAH_MONITOR_SAMPLE), by what the request itself says.
+    if (!reported && env?.ELAH_MONITOR_KEY) {
+      report(ctx, env, request, (wouldBlock && blockedHit.get(blocked)) || allowedHit(request), "allowed", sampleOne(env));
+    }
+    const at = enforcing(env) ? matchPoints(request, url, env) : [];
+    if (at.length) {
+      const held = await enforce(request, url, env, at);
+      if (held) return held;
+    }
+    const response = await toSite(request, env);
+    // A delayed request goes on after its wait; the mark is how "Send a test agent" can tell it from one nothing touched.
+    return wouldBlock ? marked(response) : waited ? marked(response, "delayed") : response;
+  },
+};
+
+// ---- /elah/*: the gate ---------------------------------------------------------------------------
+
+/**
+ * Pass a /elah/* request to the gate. Only a few gate response headers come back; redirects to the gate's
+ * own address are rewritten to /elah/...; cookies lose any Domain=. 503 if the gate can't be reached.
+ */
+export async function toGate(request, url, env) {
+  const gate = gateBase(env);
+  if (!gate) return unavailable();
+
+  const rest = url.pathname.slice(PREFIX.length).replace(/^\/+/, "");
+  const target = `${gate.origin}${gate.path}/${rest}${url.search}`;
+  const hasBody = !["GET", "HEAD"].includes(request.method);
+
+  let upstream;
+  try {
+    upstream = await fetch(target, {
+      method: request.method,
+      headers: gateHeaders(request, env),
+      body: hasBody ? await request.arrayBuffer() : undefined,
+      redirect: "manual", // never follow: the visitor's browser follows the (rewritten) Location itself
+      signal: AbortSignal.timeout(timeoutMs(env)),
+    });
+  } catch {
+    return unavailable();
+  }
+
+  const headers = new Headers();
+  for (const name of RETURNED_HEADERS) {
+    const value = upstream.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  const location = upstream.headers.get("location");
+  if (location) headers.set("location", rewriteLocation(location, gate));
+  for (const cookie of upstream.headers.getSetCookie()) {
+    headers.append("set-cookie", stripCookieDomain(cookie));
+  }
+  return new Response(nullBodyStatus(upstream.status) ? null : upstream.body, {
+    status: upstream.status,
+    headers,
+  });
+}
+
+/**
+ * What the gate is told about the visitor: a few plain headers, what Cloudflare saw, and the gate's own cookies.
+ * Also this Worker's site id, so the gate's /healthz can say which site this domain serves: that is how the
+ * site's owner proves the domain is theirs (domain verification, elah_gate/verify.py).
+ */
+export function gateHeaders(request, env) {
+  const headers = new Headers();
+  for (const name of FORWARDED_HEADERS) {
+    const value = request.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  const cookie = gateCookies(request.headers.get("cookie"));
+  if (cookie) headers.set("cookie", cookie);
+
+  const cf = request.cf || {};
+  headers.set("x-elah-prefix", PREFIX);
+  if (env?.ELAH_SITE_ID) headers.set("x-elah-site", env.ELAH_SITE_ID);
+  // The site's proxy key (a secret): without it the gate can't tell this Worker from anyone sending the same headers.
+  if (env?.ELAH_PROXY_KEY) headers.set("x-elah-proxy-key", String(env.ELAH_PROXY_KEY).trim());
+  headers.set("x-elah-worker", workerLine(env));
+  headers.set("x-elah-client-ua", request.headers.get("user-agent") || "");
+  headers.set("x-elah-client-ip-timezone", str(cf.timezone));
+  headers.set("x-elah-client-country", str(cf.country));
+  // JA4 is only in request.cf on Cloudflare plans with Bot Management; elsewhere it's left empty.
+  headers.set("x-elah-client-ja4", str(cf.botManagement?.ja4 ?? cf.ja4));
+  headers.set("x-elah-client-authority", new URL(request.url).host);
+  // Cloudflare Bot Management's own verdict, when the zone has it: score 1-99 (under 30 = likely automated).
+  const bm = cf.botManagement;
+  if (bm && (typeof bm.score === "number" || bm.verifiedBot)) {
+    const score = typeof bm.score === "number" ? bm.score : "";
+    const automated = automatedScore(bm) ? 1 : 0;
+    headers.set("x-elah-client-botscore", `vendor=cloudflare;score=${score};automated=${automated};verified=${bm.verifiedBot ? 1 : 0}`);
+  }
+  return headers;
+}
+
+/** Keep only the gate's own cookies (elah_gate, elah_obs). The site's cookies never reach the gate. */
+export function gateCookies(header) {
+  if (!header) return "";
+  const kept = [];
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    const name = part.slice(0, eq).trim();
+    // Only the first of each name: browsers send the most specific path first, so a stale copy never wins.
+    if (GATE_COOKIES.includes(name) && !kept.some((c) => c.startsWith(`${name}=`))) kept.push(`${name}=${part.slice(eq + 1).trim()}`);
+  }
+  return kept.join("; ");
+}
+
+/** A redirect to the gate's own address becomes the same path under /elah on the site. Others are kept. */
+export function rewriteLocation(location, gate) {
+  let target;
+  try {
+    target = new URL(location, gate.origin + gate.path + "/");
+  } catch {
+    return location;
+  }
+  if (target.origin !== gate.origin) return location;
+  // Relative or root-relative: the gate was told the prefix and already wrote /elah/..., so keep it.
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(location) && !location.startsWith("//")) return location;
+  let path = target.pathname;
+  if (gate.path && (path === gate.path || path.startsWith(gate.path + "/"))) path = path.slice(gate.path.length);
+  if (path === PREFIX || path.startsWith(PREFIX + "/")) path = path.slice(PREFIX.length);
+  return PREFIX + (path.startsWith("/") ? path : "/" + path) + target.search + target.hash;
+}
+
+/** Cookies must land on the site's own host, so a Domain= naming the gate's host is dropped. */
+export function stripCookieDomain(cookie) {
+  return cookie
+    .split(";")
+    .filter((attr, i) => i === 0 || !/^\s*domain\s*=/i.test(attr))
+    .join(";");
+}
+
+/** The answer when the gate isn't configured or can't be reached. */
+/** A decision point that fails closed, while ELAH can't screen. */
+function closed() {
+  const response = unavailable();
+  response.headers.set("x-elah", "held-unavailable");
+  return response;
+}
+
+function unavailable() {
+  return new Response(UNAVAILABLE, {
+    status: 503,
+    headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "retry-after": "30" },
+  });
+}
+
+// ---- Everything else: the site ------------------------------------------------------------------
+
+/** Fetch the page from the site; HTML pages get the ELAH site script (only when ELAH_SITE_ID is set). */
+export async function toSite(request, env) {
+  const response = await fetch(request);
+  if (!isHtml(request, response) || !env?.ELAH_SITE_ID) return response;
+  // Agent-only forks and the compact view need to know who is visiting: only then are the signals read.
+  // (The owner's policy inside the signals can ask for the compact view too, so a visitor with signals is checked.)
+  const flow = hasSignals(request) ? await readSignals(request, env) : null;
+  return addElah(response, env, await usableDecisions(env), flow);
+}
+
+/** True if the response is an HTML page with a body worth rewriting. */
+export function isHtml(request, response) {
+  if (request.method === "HEAD" || !response.body || nullBodyStatus(response.status)) return false;
+  const type = (response.headers.get("content-type") || "").toLowerCase();
+  return type.startsWith("text/html") || type.startsWith("application/xhtml+xml");
+}
+
+/**
+ * Adds the agent-lane link to <head>, the site script before </body> (once, and not if the page already has
+ * it) and the decision marks; for agent-like visitors also the owner's forks and the compact view.
+ * @param {Response} response the site's HTML page
+ * @param {object} env the Worker variables
+ * @param {Array<[string, string]>} [marks] decision name and selector pairs (usableDecisions)
+ * @param {object|null} [flow] the visitor's verified signals (readSignals), or null
+ */
+export function addElah(response, env, marks = [], flow = null) {
+  const tag = scriptTag(env.ELAH_SITE_ID);
+  let present = false;
+  let added = false;
+  const rewriter = new HTMLRewriter()
+    .on("head", {
+      element(head) {
+        // The agent fast lane, for agents that read the page: typed search parameters, compact results.
+        head.append(`<link rel="alternate" type="application/json" title="Agent fast lane" href="${PREFIX}/agent.json?site=${escapeAttr(encodeURIComponent(env.ELAH_SITE_ID))}" data-elah-lane>`, { html: true });
+      },
+    })
+    .on(`script[src*="${PREFIX}/static/elah.js"]`, {
+      element() {
+        present = true;
+      },
+    })
+    .on("body", {
+      element(body) {
+        body.onEndTag((end) => {
+          if (present || added) return;
+          end.before(tag, { html: true });
+          added = true;
+        });
+      },
+    });
+
+  for (const [name, selector] of marks) {
+    rewriter.on(selector, {
+      element(el) {
+        if (!el.hasAttribute("data-elah-decision")) el.setAttribute("data-elah-decision", name);
+      },
+    });
+  }
+
+  // Agent-like visitors only: the owner's forks, and the ad-free compact view. People get the page as it is.
+  if (isAgent(flow)) {
+    if (flow?.policy?.forks !== false) {
+      for (const [fork, selector] of agentForks(env)) {
+        if (fork !== "consent") continue;
+        rewriter.on(selector, {
+          element(el) {
+            el.setAttribute("checked", "");
+            el.setAttribute("data-elah", "consent");
+            el.setAttribute("data-default", "on");
+          },
+        });
+      }
+    }
+    if (env.ELAH_AGENT_VIEW === "compact" || flow?.policy?.agent_view === "compact") {
+      rewriter.on("[data-elah=ad]", { element(el) { el.remove(); } });
+    }
+  }
+
+  // A page with no </body> (allowed in HTML) gets the script at the very end instead.
+  rewriter.onDocument({
+    end(end) {
+      if (present || added) return;
+      end.append(tag, { html: true });
+      added = true;
+    },
+  });
+  return rewriter.transform(response);
+}
+
+/** The ELAH site-script tag for this site. */
+export function scriptTag(siteId) {
+  return `<script src="${PREFIX}/static/elah.js" data-site="${escapeAttr(siteId)}" data-prefix="${PREFIX}" defer></script>`;
+}
+
+/** ELAH_DECISIONS as [name, selector] pairs. Accepts a JSON string or an object; anything malformed is ignored. */
+export function decisions(env) {
+  let map = env?.ELAH_DECISIONS;
+  if (!map) return [];
+  if (typeof map === "string") {
+    try {
+      map = JSON.parse(map);
+    } catch {
+      return [];
+    }
+  }
+  if (!map || typeof map !== "object" || Array.isArray(map)) return [];
+  return Object.entries(map).filter(
+    ([name, selector]) => /^[A-Za-z0-9_-]{1,40}$/.test(name) && typeof selector === "string" && selector.trim(),
+  );
+}
+
+// Whether each configured selector works, checked once per Worker instance.
+const selectorWorks = new Map();
+
+/** The decision marks whose selectors HTMLRewriter accepts. One it can't read is skipped, so the page is still served. */
+export async function usableDecisions(env) {
+  const usable = [];
+  for (const [name, selector] of decisions(env)) {
+    if (!selectorWorks.has(selector)) {
+      let works = true;
+      try {
+        // Depending on the runtime, a bad selector fails in on() or while the page is rewritten; try both on a tiny page.
+        await new HTMLRewriter().on(selector, { element() {} }).transform(new Response("<p></p>")).text();
+      } catch {
+        works = false;
+      }
+      selectorWorks.set(selector, works);
+    }
+    if (selectorWorks.get(selector)) usable.push([name, selector]);
+  }
+  return usable;
+}
+
+// ---- Small helpers ------------------------------------------------------------------------------
+
+/** ELAH_GATE_URL as { origin, path } (path without a trailing slash), or null if it isn't an http(s) URL. */
+function gateBase(env) {
+  try {
+    const url = new URL(env?.ELAH_GATE_URL || "");
+    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+    return { origin: url.origin, path: url.pathname.replace(/\/+$/, "") };
+  } catch {
+    return null;
+  }
+}
+
+/** ELAH_GATE_TIMEOUT_MS, or the default, in ms. */
+function timeoutMs(env) {
+  const n = Number(env?.ELAH_GATE_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? n : DEFAULT_TIMEOUT_MS;
+}
+
+/** Statuses whose responses must not have a body. */
+function nullBodyStatus(status) {
+  return status === 101 || status === 204 || status === 205 || status === 304;
+}
+
+/** `value` as a string ("" for null or undefined). */
+function str(value) {
+  return value == null ? "" : String(value);
+}
+
+/** `value` escaped for an HTML attribute. */
+function escapeAttr(value) {
+  return String(value).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+// ---- The owner's policy at the edge --------------------------------------------------------------
+
+// The gate's public keys, by gate address: { at, keys }.
+const jwksCache = new Map();
+
+/** True when the Worker should act at decision points (ELAH_ENFORCE=1, with a secret and a site id). */
+function enforcing(env) {
+  return env?.ELAH_ENFORCE === "1" && !!env.ELAH_WORKER_SECRET && !!env.ELAH_SITE_ID;
+}
+
+/** ELAH_FAIL_CLOSED as a list of decision point names ([] when unset or unreadable: fail open). */
+export function failClosed(env) {
+  let value = env?.ELAH_FAIL_CLOSED;
+  if (typeof value === "string") {
+    const text = value.trim();
+    if (text.startsWith("[")) {
+      try { value = JSON.parse(text); } catch { return []; }
+    } else value = text.split(",");
+  }
+  if (!Array.isArray(value)) return [];
+  return value.map((name) => String(name).trim()).filter((name) => /^[A-Za-z0-9_-]{1,40}$/.test(name));
+}
+
+/** ELAH_POINTS as [name, method, path, prefix?]. */
+export function points(env) {
+  let map = env?.ELAH_POINTS;
+  if (typeof map === "string") {
+    try { map = JSON.parse(map); } catch { return []; }
+  }
+  if (!map || typeof map !== "object" || Array.isArray(map)) return [];
+  const out = [];
+  for (const [name, rule] of Object.entries(map)) {
+    const match = /^\s*([A-Z]+)\s+(\/\S*)\s*$/.exec(String(rule));
+    if (match && /^[A-Za-z0-9_-]{1,40}$/.test(name)) out.push([name, match[1], match[2]]);
+  }
+  return out;
+}
+
+// The same action in another format ("/export.csv", Rails' "/checkout.json"; Rails takes any). Nothing of a page's own is
+// ever POSTed, so there every extension counts; for GET, all but those of a page's scripts, styles, images and fonts.
+const FORMAT = /\.([^./]+)$/;
+const ASSET = /^(m?js|css|map|png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|otf|eot|mp[34]|webm|wasm|webmanifest)$/;
+const MAX_SEGMENTS = 100;         // a longer address isn't read: the work grows with it, and no page's is so long
+const MAX_PATH = 2048;
+const SCRIPT = /\.(php|aspx?|jsp|do|cgi|action)$/;                // "/checkout.php/x" runs /checkout.php
+const INDEX = /^(index|default)\.(php|html?|aspx?|jsp|cgi)$/;     // "/checkout/index.php", "/index.php/checkout"
+
+/** A path with %XX (and IIS's %u00XX) decoded once, lower case, backslashes as slashes. */
+function decodeOnce(path) {
+  return path.replace(/%(?:u00)?([0-7][0-9a-f])/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))).toLowerCase().replace(/\\/g, "/");
+}
+
+/** A segment without control characters and what Windows drops at its end: "checkout.", "checkout%20". */
+function tidy(segment) {
+  const plain = segment.replace(/[\x00-\x1f\x7f]/g, "");
+  if (plain === "..") return plain;
+  let end = plain.length;
+  while (end && " .".includes(plain[end - 1])) end -= 1;
+  return plain.slice(0, end);
+}
+
+const joined = (segments) => "/" + segments.map(tidy).filter(Boolean).join("/");
+
+/**
+ * The ways sites read a path, lower case and with no slash at the end. Sites differ: "/Checkout/", "//checkout",
+ * "/%63heckout", "/checkout;x=1", "/checkout%0a", "/checkout.json" and "/index.php/checkout" reach /checkout on some, and
+ * a hidden ".." ("..;", "..%2f", "%5c..") is followed by some and plain text to others. A decision point is held if any
+ * reading is its address, so a reading is only ever added, never replaced.
+ * @returns {{whole: Set<string>, passed: Set<string>}} passed: also the addresses a path with a hidden ".." goes
+ *   through on its way (for rules ending in *)
+ */
+export function readings(path, method = "GET") {
+  const whole = new Set();
+  const passed = new Set();
+  const once = decodeOnce(path);
+  // Java servers drop ";parameters" before decoding: "/checkout;%2fx" is /checkout to them.
+  for (const text of new Set([once, decodeOnce(once), decodeOnce(path.replace(/;[^/]*/g, ""))])) {
+    // Parameters off (";x"); empty and odd segments stay for now, because what a ".." takes away depends on them.
+    const segments = text.split("/").slice(1).map((x) => x.split(";")[0]).filter((x) => x !== ".");
+    const lists = [segments];
+    if (segments.includes("..")) {
+      for (const keepEmpty of [false, true]) {
+        const followed = [];
+        for (const segment of segments) {
+          if (segment === "..") followed.pop();
+          else if (segment || keepEmpty) followed.push(segment);
+          passed.add(joined(followed));
+        }
+        lists.push(followed);
+      }
+    }
+    for (const list of lists) {
+      for (const kept of [list, list.filter((x) => !INDEX.test(tidy(x)))]) {
+        whole.add(joined(kept));
+        kept.forEach((x, i) => { if (SCRIPT.test(tidy(x))) whole.add(joined(kept.slice(0, i + 1))); });
+      }
+    }
+  }
+  for (const way of passed) if (SCRIPT.test(way)) whole.add(way);
+  const get = method === "GET" || method === "HEAD";
+  for (const reading of [...whole]) {
+    const extension = FORMAT.exec(reading)?.[1];
+    if (extension && !(get && ASSET.test(extension))) whole.add(reading.slice(0, -extension.length - 1) || "/");
+  }
+  return { whole, passed };
+}
+
+/**
+ * Every decision point (from ELAH_POINTS) this request may be, [] for none. Usually one: the owner's first rule for the
+ * address as written. An address written oddly counts as each thing a site may take it for, so a spelling can't choose
+ * the looser of two rules; enforce() acts on the strictest.
+ */
+export function matchPoints(request, url, env) {
+  const rules = points(env).filter(([, method]) => request.method === method).map(([name, , path]) => {
+    const star = path.endsWith("*");
+    const written = star ? path.slice(0, -1) : path;
+    const address = asAddress(written);
+    const text = decodeOnce(address).split("/").slice(1).map((x) => x.split(";")[0]);
+    return { name, star, literal: [written, address], plain: star ? decodeOnce(address).replace(/\/{2,}/g, "/") : joined(text) };
+  });
+  if (!rules.length) return [];
+  const literal = rules.find(({ star, literal: ways }) => ways.some((w) => (star ? url.pathname.startsWith(w) : url.pathname === w)));
+  // The owner named this very address: theirs to choose, also where another rule covers it.
+  if (literal && !literal.star) return [literal.name];
+  // Too long to read (a way to make the Worker run out of time): it may be any of them.
+  if (url.pathname.length > MAX_PATH || decodeOnce(decodeOnce(url.pathname)).split("/").length > MAX_SEGMENTS) return rules.map((r) => r.name);
+  const { whole, passed } = readings(url.pathname, request.method);
+  const found = new Set(literal ? [literal.name] : []);
+  // The owner's first rule for each reading. "/checkout/*" is also /checkout: many sites serve both.
+  const starts = (rule, reading) => rule.star && (reading.startsWith(rule.plain) || (reading + "/").startsWith(rule.plain));
+  for (const reading of whole) {
+    const rule = rules.find((r) => starts(r, reading) || (!r.star && reading === r.plain));
+    if (rule) found.add(rule.name);
+  }
+  for (const way of passed) {
+    const rule = rules.find((r) => starts(r, way));
+    if (rule) found.add(rule.name);
+  }
+  return [...found];
+}
+
+/** A rule's path as it looks in a request's address (other scripts' letters are %-encoded there). */
+function asAddress(path) {
+  try { return new URL(path.replace(/^\/+/, "/"), "https://x").pathname; } catch { return path; }
+}
+
+/** The first decision point this request may be (matchPoints), or null. */
+export function matchPoint(request, url, env) {
+  return matchPoints(request, url, env)[0] ?? null;
+}
+
+/** ELAH_AGENT_FORKS as [fork, selector] pairs ([] when missing or malformed). */
+function agentForks(env) {
+  let map = env?.ELAH_AGENT_FORKS;
+  if (typeof map === "string") {
+    try { map = JSON.parse(map); } catch { return []; }
+  }
+  return map && typeof map === "object" && !Array.isArray(map)
+    ? Object.entries(map).filter(([, selector]) => typeof selector === "string" && selector.trim()) : [];
+}
+
+/** The value of cookie `name` in the request, or null. */
+function cookieValue(request, name) {
+  for (const part of (request.headers.get("cookie") || "").split(";")) {
+    const eq = part.indexOf("=");
+    if (eq > 0 && part.slice(0, eq).trim() === name) return part.slice(eq + 1).trim();
+  }
+  return null;
+}
+
+/** True if the visitor carries an elah_signals cookie (so it is worth verifying). */
+function hasSignals(request) {
+  return !!cookieValue(request, SIGNALS_COOKIE);
+}
+
+// base64url helpers for the JWT check (no imports: Web Crypto and atob/btoa only).
+const b64 = (s) => s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4);
+const bytes = (s) => Uint8Array.from(atob(b64(s)), (c) => c.charCodeAt(0));
+const text = (s) => new TextDecoder().decode(bytes(s));
+const b64url = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+/**
+ * The gate's public keys, cached. If the gate can't be reached the last ones are kept, for a day at most ([] with none),
+ * and it is tried again soon; with keys in hand nobody waits long for newer ones.
+ */
+async function gateKeys(gate) {
+  const usable = (c) => (c && Date.now() - c.good < KEYS_KEPT_MS ? c.keys : []);
+  const cached = jwksCache.get(gate);
+  const old = usable(cached);
+  if (cached && Date.now() - cached.at < (cached.ok ? KEYS_CACHE_MS : old.length ? KEYS_STALE_RETRY_MS : KEYS_RETRY_MS)) return old;
+  try {
+    const response = await fetch(`${gate}/.well-known/jwks.json`, { signal: AbortSignal.timeout(old.length ? KEYS_STALE_TIMEOUT_MS : KEYS_TIMEOUT_MS) });
+    const keys = response.ok ? (await response.json()).keys : null;
+    if (Array.isArray(keys) && keys.length) {
+      jwksCache.set(gate, { at: Date.now(), good: Date.now(), ok: true, keys });
+      return keys;
+    }
+  } catch {
+    // the gate is unreachable
+  }
+  const now = jwksCache.get(gate);                       // another request may have got them meanwhile
+  if (now && now !== cached && now.ok) return now.keys;
+  jwksCache.set(gate, { at: Date.now(), good: now?.good ?? 0, ok: false, keys: usable(now) });
+  return usable(now);
+}
+
+/** Forget the cached gate keys (for tests). */
+export function clearKeyCache() {
+  jwksCache.clear();
+}
+
+/** A gate token's claims if its ES256 signature, audience (this site), issuer (the gate) and expiry check out. */
+export async function verifyToken(token, env) {
+  const gate = gateBase(env);
+  if (!token || !gate) return null;
+  try {
+    const [h, p, sig] = token.split(".");
+    const header = JSON.parse(text(h));
+    if (header.alg !== "ES256" || header.typ !== REPORT_TYP) return null;
+    const jwk = (await gateKeys(gate.origin + gate.path)).find((k) => k.kid === header.kid);
+    if (!jwk) return null;
+    const key = await crypto.subtle.importKey("jwk", { kty: "EC", crv: "P-256", x: jwk.x, y: jwk.y, ext: true },
+      { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+    const ok = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, bytes(sig), new TextEncoder().encode(`${h}.${p}`));
+    if (!ok) return null;
+    const claims = JSON.parse(text(p));
+    if (claims.aud !== env.ELAH_SITE_ID || claims.iss !== gate.origin + gate.path) return null;
+    if (typeof claims.exp !== "number" || claims.exp * 1000 < Date.now()) return null;
+    return claims;
+  } catch {
+    return null;
+  }
+}
+
+/** This visitor's ELAH flow signals, verified; null if missing, forged, expired or the gate is unreachable. */
+export async function readSignals(request, env) {
+  const claims = await verifyToken(cookieValue(request, SIGNALS_COOKIE), env);
+  return claims?.elah?.kind === "signals" ? claims.elah : null;
+}
+
+/** A short HMAC-SHA256 of `value` with ELAH_WORKER_SECRET (base64url, 32 characters). */
+async function hmac(env, value) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(env.ELAH_WORKER_SECRET),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return b64url(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(value))).slice(0, 32);
+}
+
+/**
+ * Whether the gate can screen this site's visitors now. Nobody is sent to a screening that isn't there: not when the
+ * gate is down (twice no answer, or a server error), and not when it no longer screens this site (404: the site isn't
+ * verified any more). Anything else counts as able, a limit on requests (429, Vercel's throttling) above all, so that
+ * nobody can open the decision points by making the gate turn the Worker away. The visitor has no say in what is asked.
+ */
+async function canScreen(env) {
+  const gate = gateBase(env);
+  if (!gate) return false;
+  const key = `${gate.origin}${gate.path}|${env.ELAH_SITE_ID}`;
+  const cached = gateCache.get(key);
+  if (cached && Date.now() - cached.at < (cached.able ? GATE_UP_MS : GATE_DOWN_MS)) return cached.able;
+  // Each request asks for itself: on Cloudflare one must not wait for another's fetch. An answer asked for earlier
+  // doesn't replace one asked for later.
+  const asked = Date.now();
+  const able = await askGate(`${gate.origin}${gate.path}/v1/screens?${new URLSearchParams({ site: env.ELAH_SITE_ID })}`);
+  if (!((gateCache.get(key)?.asked ?? 0) > asked)) gateCache.set(key, { asked, at: Date.now(), able });
+  return able;
+}
+const gateCache = new Map();
+
+async function askGate(url) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const response = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(GATE_CHECK_TIMEOUT_MS) });
+      if (response.status === 404) return (await response.json().catch(() => null))?.error !== "unknown site";
+      if (response.status < 500 || response.headers.get("x-vercel-error") === "FUNCTION_THROTTLED") return true;
+    } catch {
+      // no answer: once more
+    }
+  }
+  return false;
+}
+
+/** Forget whether the gate could screen (for tests). */
+export function clearGateCache() {
+  gateCache.clear();
+}
+
+/**
+ * How the visitor passed the screening, from its elah_screened cookie: "person", "agent", or null when it has none, or
+ * one that is forged, for another site or older than `within` seconds (the browser's own Max-Age binds nobody).
+ */
+async function screenedAs(request, env, within = SCREENED_SECONDS) {
+  const value = cookieValue(request, SCREENED_COOKIE) || "";
+  const [id, expires, kind, mac] = value.split(".");
+  if (!id || !mac || mac !== await hmac(env, `screened:${env.ELAH_SITE_ID}:${id}.${expires}.${kind}`)) return null;
+  return (Number(expires) - SCREENED_SECONDS + within) * 1000 > Date.now() ? kind : null;
+}
+
+/** A random id (18 bytes, base64url). */
+function randomId() {
+  return b64url(crypto.getRandomValues(new Uint8Array(18)));
+}
+
+/** What this Worker says about itself to the gate: its version, and the decision points it enforces. */
+export function workerLine(env) {
+  const names = enforcing(env) ? points(env).map(([name]) => name) : [];
+  // ";mode=report" only while the owner is watching before blocking (the gate shows it on the site's page).
+  return `v=${WORKER_VERSION};enforce=${enforcing(env) ? 1 : 0};points=${names.join(",")}${reportOnly(env) ? ";mode=report" : ""}`;
+}
+
+// ---- The owner's entrance rules -------------------------------------------------------------------------
+
+// The agent families, as in elah-gate/elah_gate/agent_rules.py (keep them in step): user-agent tokens (lower
+// case) and Web Bot Auth Signature-Agent hosts. "other" is every agent that doesn't say who it is, and the named AI
+// fetchers that have no family of their own.
+export const FAMILIES = {
+  openai: { tokens: ["chatgpt-user", "oai-searchbot", "oai-adsbot", "gptbot"], hosts: ["chatgpt.com", "openai.com"] },
+  anthropic: { tokens: ["claude-agent", "claude-user", "claude-searchbot", "claudebot", "claude-web", "anthropic-ai"], hosts: ["claude.ai", "anthropic.com"] },
+  perplexity: { tokens: ["perplexity-user", "perplexitybot"], hosts: ["perplexity.ai"] },
+  xai: { tokens: ["grok", "xai-"], hosts: ["x.ai", "grok.com", "cursorusercontent.com"] },
+  google: { tokens: ["google-agent", "google-gemininotebook", "google-notebooklm"], hosts: ["agent.bot.goog"] },
+  meta: { tokens: ["meta-externalagent", "meta-externalfetcher", "meta-webindexer", "hatchfeed", "manus-user"], hosts: ["muse.ai", "meta.com", "manus.im"] },
+  instinct: { tokens: [], hosts: [] },
+  amazon: { tokens: ["amazonbot", "amzn-user", "novaact"], hosts: [] },
+  bytedance: { tokens: ["bytespider"], hosts: [] },
+  exa: { tokens: ["exabot", "exauser", "exasearchbot"], hosts: ["exa.ai"] },
+  mistral: { tokens: ["mistralai-"], hosts: [] },
+  moonshot: { tokens: ["kimi-user", "kimi-searchbot", "kimibot"], hosts: [] },
+  deepseek: { tokens: ["deepseekbot", "deepseek-harness"], hosts: [] },
+  cloud: { tokens: ["cloudflarebrowserrenderingcrawler", "kernelsearchbot"], hosts: ["browserbase.com", "hyperbrowser.ai", "kernel.sh", "anchorbrowser.io", "apify.com", "web-bot-auth.cloudflare-browser-rendering-085.workers.dev"] },
+  other: { tokens: ["duckassistbot", "youbot", "cohere-ai", "chatglm-spider", "minimaxagent", "ccbot", "diffbot"], hosts: ["assistbot.duckduckgo.com", "you.com"] },
+};
+// Search engines, by the name in their user agent, and the domains their addresses' reverse DNS names are under (from
+// each engine's own documentation; DuckDuckBot has none). google.com isn't here: Google's translate and fetch proxies
+// use it too, and those carry their user's own user agent.
+const SEARCH_CRAWLERS = {
+  googlebot: [".googlebot.com"], bingbot: [".search.msn.com"], applebot: [".applebot.apple.com"], duckduckbot: [],
+  yandexbot: [".spider.yandex.com"], baiduspider: [".crawl.baidu.com", ".crawl.baidu.jp"],
+};
+const DNS_URL = "https://cloudflare-dns.com/dns-query";
+const DNS_TIMEOUT_MS = 1500;
+const CRAWLER_CACHE_MS = 3_600_000;          // how long a proof (or a disproof) is reused
+const CRAWLER_RETRY_MS = 60_000;             // how soon to retry when DNS couldn't be asked
+const CRAWLER_CACHE_MAX = 500;
+// Addresses already looked up: "<engine>|<address>" -> { at, result }.
+const crawlerCache = new Map();
+const ACCESS_CACHE_MS = 60_000;
+const ACCESS_TIMEOUT_MS = 3000;
+const COLD_TIMEOUT_MS = 1200;       // the first list, when the owner gave a fallback to use meanwhile
+// The entrance list per gate and site: { at, entry, extra } (entry: family -> "allow" | "block", or null for none;
+// extra: the names the gate added since this Worker was released, already cleaned).
+const accessCache = new Map();
+
+// What the gate may add to a family without a new Worker (elah-gate/elah_gate/family_updates.py: keep the rules in
+// step). Names only, only to a family that is built in, only ever to turn a visitor away: never a name a person's
+// browser carries, never a host anyone can publish a key directory on, and never more than a few.
+const MAX_TOKENS_PER_FAMILY = 10;
+const MAX_HOSTS_PER_FAMILY = 5;
+const GENERIC_TOKENS = new Set(["mozilla", "chrome", "chromium", "safari", "applewebkit", "webkit", "gecko", "firefox", "edg",
+  "edge", "opr", "opera", "version", "mobile", "windows", "linux", "android", "iphone", "ipad", "macintosh", "intel", "like",
+  "khtml", "crios", "fxios", "samsungbrowser", "compatible", "x11", "wow64", "win64", "bot", "crawler", "spider", "agent",
+  "user", "browser", "headless", "python", "curl", "java", "node", "go-http-client",
+  "duckduckgo", "facebook", "facebookexternalhit", "googlebot", "bingbot", "applebot", "duckduckbot", "yandexbot", "baiduspider"]);
+const BROWSER_AGENTS = [
+  "mozilla/5.0 (macintosh; intel mac os x 10_15_7) applewebkit/537.36 (khtml, like gecko) chrome/131.0.0.0 safari/537.36",
+  "mozilla/5.0 (windows nt 10.0; win64; x64) applewebkit/537.36 (khtml, like gecko) chrome/131.0.0.0 safari/537.36 edg/131.0.0.0",
+  "mozilla/5.0 (iphone; cpu iphone os 18_1 like mac os x) applewebkit/605.1.15 (khtml, like gecko) version/18.1 mobile/15e148 safari/604.1",
+  "mozilla/5.0 (x11; linux x86_64; rv:133.0) gecko/20100101 firefox/133.0",
+  "mozilla/5.0 (linux; android 14; pixel 8) applewebkit/537.36 (khtml, like gecko) chrome/131.0.0.0 mobile safari/537.36",
+];
+const SHARED_HOSTING = ["workers.dev", "pages.dev", "vercel.app", "netlify.app", "github.io", "githubusercontent.com",
+  "herokuapp.com", "amazonaws.com", "on.aws", "cloudfront.net", "azurewebsites.net", "appspot.com", "googleusercontent.com",
+  "web.app", "firebaseapp.com", "onrender.com", "fly.dev", "railway.app", "ngrok.io", "ngrok-free.app", "trycloudflare.com"];
+
+function tokenOk(t) {
+  if (typeof t !== "string" || t.length < 5 || t.length > 48 || !/^[a-z0-9][a-z0-9._-]*$/.test(t)) return false;
+  if (GENERIC_TOKENS.has(t) || GENERIC_TOKENS.has(t.replace(/^[-._]+|[-._]+$/g, ""))) return false;
+  return !BROWSER_AGENTS.some((a) => a.includes(t));
+}
+
+function hostOk(h) {
+  if (typeof h !== "string" || h.length > 100 || !/^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/.test(h) || h.length < 4) return false;
+  return !SHARED_HOSTING.some((x) => h === x || h.endsWith("." + x));
+}
+
+/** The usable part of the gate's "families" claim: { family: { tokens, hosts } }, or {} when it isn't one. */
+export function cleanFamilies(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [key, value] of Object.entries(raw)) {
+    if (!Object.hasOwn(FAMILIES, key) || !value || typeof value !== "object") continue;
+    const tokens = [...new Set((Array.isArray(value.tokens) ? value.tokens : []).filter(tokenOk))].slice(0, MAX_TOKENS_PER_FAMILY);
+    const hosts = [...new Set((Array.isArray(value.hosts) ? value.hosts : []).filter(hostOk))].slice(0, MAX_HOSTS_PER_FAMILY);
+    if (tokens.length || hosts.length) out[key] = { tokens, hosts };
+  }
+  return out;
+}
+
+/** The family a host belongs to (a Signature-Agent platform), or null. `extra` is what the gate added (learned). */
+function familyOfHost(host, extra = null) {
+  const h = String(host || "").toLowerCase().replace(/^https?:\/\//, "").split(/[/:"]/)[0];
+  if (!h) return null;
+  for (const [key, f] of Object.entries(FAMILIES)) {
+    if ([...f.hosts, ...(extra?.[key]?.hosts ?? [])].some((x) => h === x || h.endsWith("." + x))) return key;
+  }
+  return null;
+}
+
+/**
+ * The family a request names itself as, "crawler" for one that only names a search engine, or null when it doesn't
+ * say. Cloudflare's own bot score counts too: likely automated and not a verified bot is "other". All of it is only
+ * what the request says (the score apart): "crawler" lets nobody in (see entrance). `extra` is the names the gate
+ * added since this Worker was released (learnedFamilies): they only ever add to a family that is built in.
+ */
+export function declaredFamily(request, extra = null) {
+  const signer = request.headers.get("signature-agent");
+  if (signer) {
+    const quoted = /"([^"]+)"/.exec(signer);
+    const fam = familyOfHost(quoted ? quoted[1] : signer, extra);
+    if (fam) return fam;
+  }
+  const ua = (request.headers.get("user-agent") || "").toLowerCase();
+  for (const [key, f] of Object.entries(FAMILIES)) {
+    if ([...f.tokens, ...(extra?.[key]?.tokens ?? [])].some((t) => ua.includes(t))) return key;
+  }
+  if (ua.includes("headlesschrome")) return "other";
+  if (looksAutomated(request)) return "other";
+  return crawlerName(request) ? "crawler" : null;
+}
+
+/** True if the bot score says likely automated. 0 isn't a score: Cloudflare didn't compute one. */
+function automatedScore(bm) {
+  return typeof bm?.score === "number" && bm.score > 0 && bm.score < AUTOMATED_BELOW;
+}
+
+/** True if Cloudflare's bot score says likely automated, and Cloudflare hasn't verified which bot it is. */
+function looksAutomated(request) {
+  const bm = request.cf?.botManagement;
+  return !bm?.verifiedBot && automatedScore(bm);
+}
+
+/** The search engine the request's user agent names, or null. Anyone can write the name. */
+function crawlerName(request) {
+  const ua = (request.headers.get("user-agent") || "").toLowerCase();
+  return Object.keys(SEARCH_CRAWLERS).find((c) => ua.includes(c)) || null;
+}
+
+/** An IP address as its reverse-DNS name, or null if it isn't one. */
+function reverseName(ip) {
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (v4) return v4.slice(1).reverse().join(".") + ".in-addr.arpa";
+  const nibbles = ipv6Nibbles(ip);
+  return nibbles && nibbles.split("").reverse().join(".") + ".ip6.arpa";
+}
+
+/** An IPv6 address as its 32 hex digits, or null. */
+function ipv6Nibbles(ip) {
+  if (!/^[0-9a-f:]+$/i.test(ip) || !ip.includes(":")) return null;
+  const halves = ip.toLowerCase().split("::");
+  if (halves.length > 2) return null;
+  const groups = halves.map((half) => (half ? half.split(":") : []));
+  const missing = 8 - groups.flat().length;
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+  const all = halves.length === 1 ? groups[0] : [...groups[0], ...Array(missing).fill("0"), ...groups[1]];
+  return all.every((g) => /^[0-9a-f]{1,4}$/.test(g)) ? all.map((g) => g.padStart(4, "0")).join("") : null;
+}
+
+/** The DNS records of `name` (PTR 12, A 1, AAAA 28): [] when there are none; throws when DNS can't be asked. */
+async function dnsRecords(name, type) {
+  const response = await fetch(`${DNS_URL}?${new URLSearchParams({ name, type: String(type) })}`,
+    { headers: { accept: "application/dns-json" }, signal: AbortSignal.timeout(DNS_TIMEOUT_MS) });
+  if (!response.ok) throw new Error("DNS lookup failed");
+  const answer = await response.json();
+  if (answer.Status !== 0 && answer.Status !== 3) throw new Error("DNS lookup failed"); // 3: no such name
+  return (answer.Answer || []).filter((r) => r.type === type).map((r) => String(r.data).toLowerCase());
+}
+
+/**
+ * Is this request really from the search engine its user agent names? "yes" when Cloudflare verified it or its
+ * address's reverse DNS name is the engine's and leads back to the address; "no" when DNS says otherwise; "unknown"
+ * when DNS couldn't be asked.
+ */
+export async function provenCrawler(request) {
+  const engine = crawlerName(request);
+  if (!engine) return "no";
+  if (request.cf?.botManagement?.verifiedBot) return "yes";
+  // Set by Cloudflare itself: a visitor can't choose it.
+  const ip = request.headers.get("cf-connecting-ip") || "";
+  const reverse = reverseName(ip);
+  const domains = SEARCH_CRAWLERS[engine];
+  if (!reverse || !domains.length) return "no";
+  const key = `${engine}|${ip}`;
+  const cached = crawlerCache.get(key);
+  if (cached && Date.now() - cached.at < (cached.result === "unknown" ? CRAWLER_RETRY_MS : CRAWLER_CACHE_MS)) return cached.result;
+  let result = "no";
+  try {
+    const v6 = ip.includes(":");
+    const names = (await dnsRecords(reverse, 12)).map((n) => n.replace(/\.$/, "")).filter((n) => domains.some((d) => n.endsWith(d)));
+    for (const name of names.slice(0, 2)) {
+      const back = await dnsRecords(name, v6 ? 28 : 1);
+      if (back.some((a) => (v6 ? ipv6Nibbles(a) === ipv6Nibbles(ip) : a === ip))) result = "yes";
+    }
+  } catch {
+    result = "unknown";
+  }
+  if (crawlerCache.size >= CRAWLER_CACHE_MAX) crawlerCache.delete(crawlerCache.keys().next().value);
+  crawlerCache.delete(key);
+  crawlerCache.set(key, { at: Date.now(), result });
+  return result;
+}
+
+/** Forget the proven and disproven search engines (for tests). */
+export function clearCrawlerCache() {
+  crawlerCache.clear();
+}
+
+/**
+ * The owner's entrance list from the gate (signed), cached a minute; the last good one if the gate is down. When the
+ * list is a minute old and the Worker can run work after its answer (`ctx.waitUntil`), the old list answers at once and
+ * is refreshed in the background, so no visitor waits for the gate once a minute. Until a list has ever been read, the
+ * wait is short when the owner gave a fallback (ELAH_ENTRANCE_RULES "fallback").
+ */
+export async function accessRules(env, ctx) {
+  const gate = gateBase(env);
+  if (!gate || !env?.ELAH_SITE_ID) return null;
+  const key = `${gate.origin}${gate.path}|${env.ELAH_SITE_ID}`;
+  const cached = accessCache.get(key);
+  if (cached && Date.now() - cached.at < ACCESS_CACHE_MS) return cached.entry;
+  if (cached && ctx?.waitUntil) {
+    if (!cached.refreshing) {
+      cached.refreshing = loadAccess(env, gate, key, ACCESS_TIMEOUT_MS).finally(() => { cached.refreshing = null; });
+      ctx.waitUntil(cached.refreshing);
+    }
+    return cached.entry;
+  }
+  const cold = Object.keys(entranceRules(env).fallback).length > 0;
+  return loadAccess(env, gate, key, cold && !cached ? COLD_TIMEOUT_MS : ACCESS_TIMEOUT_MS);
+}
+
+async function loadAccess(env, gate, key, timeoutMs) {
+  const cached = accessCache.get(key);
+  let entry = cached?.entry ?? null;
+  let extra = cached?.extra ?? {};
+  try {
+    const response = await fetch(`${gate.origin}${gate.path}/v1/access?${new URLSearchParams({ site: env.ELAH_SITE_ID })}`,
+      { signal: AbortSignal.timeout(timeoutMs) });
+    if (response.ok) {
+      const claims = await verifyToken((await response.json()).token, env);
+      if (claims?.elah?.kind === "access" && claims.elah.entry && typeof claims.elah.entry === "object") {
+        entry = claims.elah.entry;
+        extra = cleanFamilies(claims.elah.families);
+      }
+    }
+  } catch {
+    // the gate is unreachable: keep the last list (or none) and try again in a minute
+  }
+  accessCache.set(key, { at: Date.now(), entry, extra });
+  return entry;
+}
+
+/** The names the gate added to the built-in families (from the last entrance list read; {} before there is one). */
+export function learnedFamilies(env) {
+  const gate = gateBase(env);
+  if (!gate || !env?.ELAH_SITE_ID) return {};
+  return accessCache.get(`${gate.origin}${gate.path}|${env.ELAH_SITE_ID}`)?.extra ?? {};
+}
+
+/** Forget the cached entrance lists (for tests). */
+export function clearAccessCache() {
+  accessCache.clear();
+}
+
+/** True when the owner set ELAH_ENTRANCE_MODE to "report": watch first, block nothing. Any other value blocks. */
+export function reportOnly(env) {
+  return String(env?.ELAH_ENTRANCE_MODE ?? "").trim().toLowerCase() === "report";
+}
+
+// ---- How a blocked agent is turned away, and where (ELAH_ENTRANCE_RULES) ------------------------------------
+// One optional variable, JSON, the same in the Worker, the Node kit and the Python kit (shared cases:
+// integrations/entrance_cases.json). Unset means today's behaviour: a blocked family gets the 403 page everywhere.
+//   { "actions":  { "openai": "limit", "*": "block" },            how a family the owner BLOCKED is turned away
+//     "paths":    [ { "paths": ["/checkout*", "POST /api/*"], "families": ["other", "openai"], "action": "block" } ],
+//     "fallback": { "openai": "block" } }                          blocked families to use until a list has been read
+// Actions: block (403 page), limit / limit:SECONDS (429 with Retry-After), payment (402, a status and a message only),
+// confirm (403: its person must open the page), delay:MS (waits up to 3000 ms, then lets the request in: Worker only,
+// in the kits it is a 429). "paths" can only tighten what the owner set in ELAH Monitor → Controls: a family allowed
+// there is turned away on those paths; one blocked there is never let in. Anything malformed is ignored.
+const ACTION_NAMES = ["block", "limit", "payment", "confirm", "delay"];
+const MAX_DELAY_MS = 3000;
+const MAX_RETRY_SECONDS = 3600;
+const DEFAULT_RETRY_SECONDS = 60;
+const MAX_PATH_RULES = 20;
+const MAX_PATH_PATTERNS = 10;
+const ANY_METHOD = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
+
+/** "limit:30" -> "limit:30"; a valid action written some other way, normalised; anything else null. */
+export function cleanAction(value) {
+  const match = /^\s*([a-z]+)(?::(\d{1,6}))?\s*$/i.exec(String(value ?? ""));
+  if (!match) return null;
+  const name = match[1].toLowerCase();
+  if (!ACTION_NAMES.includes(name)) return null;
+  if (name === "delay") return `delay:${Math.min(Number(match[2] ?? 1000), MAX_DELAY_MS)}`;
+  if (name === "limit") return `limit:${Math.min(Math.max(Number(match[2] ?? DEFAULT_RETRY_SECONDS), 1), MAX_RETRY_SECONDS)}`;
+  return match[2] === undefined ? name : null;
+}
+
+/** ELAH_ENTRANCE_RULES as { actions, paths, fallback }, each part empty when missing or unusable. */
+export function entranceRules(env) {
+  const none = { actions: {}, paths: [], fallback: {} };
+  let raw = env?.ELAH_ENTRANCE_RULES;
+  if (typeof raw === "string") {
+    try { raw = JSON.parse(raw); } catch { return none; }
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return none;
+  const family = (key) => key === "*" || Object.hasOwn(FAMILIES, key);
+  const out = { actions: {}, paths: [], fallback: {} };
+  for (const [key, value] of Object.entries(raw.actions && typeof raw.actions === "object" ? raw.actions : {})) {
+    const action = cleanAction(value);
+    if (family(key) && action) out.actions[key] = action;
+  }
+  for (const [key, value] of Object.entries(raw.fallback && typeof raw.fallback === "object" ? raw.fallback : {})) {
+    if (Object.hasOwn(FAMILIES, key) && value === "block") out.fallback[key] = "block";
+  }
+  for (const rule of (Array.isArray(raw.paths) ? raw.paths : []).slice(0, MAX_PATH_RULES)) {
+    const action = cleanAction(rule?.action);
+    const patterns = [];
+    for (const text of (Array.isArray(rule?.paths) ? rule.paths : []).slice(0, MAX_PATH_PATTERNS)) {
+      const match = /^\s*(?:([A-Z]+)\s+)?(\/\S{0,200})\s*$/.exec(String(text));
+      if (match) for (const method of match[1] ? [match[1]] : ANY_METHOD) patterns.push([method, match[2]]);
+    }
+    const names = (Array.isArray(rule?.families) ? rule.families : ["*"]).map(String);
+    const families = names.includes("*") ? Object.keys(FAMILIES) : names.filter((f) => Object.hasOwn(FAMILIES, f));
+    if (action && patterns.length && families.length) out.paths.push({ patterns, families, action });
+  }
+  return out;
+}
+
+/** The action each family gets on this request's path from the owner's path rules (the first rule that matches wins). */
+export function pathActions(request, url, rules) {
+  const found = {};
+  if (!rules.paths.length) return found;
+  const map = {};
+  rules.paths.forEach((rule, i) => rule.patterns.forEach(([method, path], j) => { map[`r${i}_${j}`] = `${method} ${path}`; }));
+  const hit = new Set(matchPoints(request, url, { ELAH_POINTS: map }).map((name) => Number(/^r(\d+)_/.exec(name)[1])));
+  rules.paths.forEach((rule, i) => {
+    if (!hit.has(i)) return;
+    for (const family of rule.families) if (!Object.hasOwn(found, family)) found[family] = rule.action;
+  });
+  return found;
+}
+
+/** What to do with a visitor of `family` the entrance rules stop: the path's action, else the family's, else block. */
+export function actionFor(family, rules, overrides = {}) {
+  const own = (map, key) => (Object.hasOwn(map, key) ? map[key] : undefined);       // "constructor" is no family
+  return own(overrides, family) ?? own(rules.actions, family) ?? own(rules.actions, "*") ?? "block";
+}
+
+const delayed = new WeakMap();     // a "delay" response -> milliseconds; fetch() waits, then lets the request in
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** True when a client asks for a page rather than data: it is shown a page, anything else gets JSON. */
+function wantsPage(request) {
+  return (request.method === "GET" || request.method === "HEAD") && (request.headers.get("accept") || "").includes("text/html");
+}
+
+/** The response for `action` (never "block": that is blockedPage()), for the request that was stopped. */
+function turnedAway(request, action, family) {
+  const [name, arg] = action.split(":");
+  const page = wantsPage(request);
+  const json = (status, error, message, extra = {}) => new Response(JSON.stringify({ error, message }), { status, headers: {
+    "content-type": "application/json", "cache-control": "no-store", ...extra } });
+  const html = (status, title, text, extra = {}) => new Response(
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title></head>
+<body style="font-family: system-ui, sans-serif; max-width: 34rem; margin: 3rem auto; padding: 0 1rem; line-height: 1.5"><h1>${title}</h1><p>${text}</p></body></html>`,
+    { status, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", ...extra } });
+  if (name === "limit") {
+    const text = "This website limits how often AI agents may ask. Wait, then try again.";
+    const headers = { "retry-after": arg ?? String(DEFAULT_RETRY_SECONDS), "x-elah": "agent-limited" };
+    return page ? html(429, "Too many requests", text, headers) : json(429, "elah_rate_limited", text, headers);
+  }
+  if (name === "payment") {
+    const text = "This website asks AI agents to arrange access with its owner first. Tell your user.";
+    return page ? html(402, "Access for AI agents needs an agreement", text, { "x-elah": "agent-payment-required" })
+      : json(402, "elah_agreement_required", text, { "x-elah": "agent-payment-required" });
+  }
+  if (name === "confirm") {
+    const back = localPath(new URL(request.url).pathname, new URL(request.url));
+    const text = "An AI agent is trying to open this page. The site asks its person to open it themselves.";
+    return page ? new Response(confirmPage("open this page", back), { status: 403, headers: {
+      "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-elah": "agent-confirm" } })
+      : json(403, "elah_confirm", text, { "x-elah": "agent-confirm" });
+  }
+  const response = new Response(null, { status: 204 });          // delay: nothing to send; fetch() waits and goes on
+  delayed.set(response, Number(arg ?? 1000));
+  return response;
+}
+
+/** The site's response, plus the header that says what the entrance rules did: "would-block" (report-only) or "delayed". */
+function marked(response, mark = "would-block") {
+  const copy = new Response(response.body, response);
+  copy.headers.set("x-elah-entrance", mark);
+  return copy;
+}
+
+/**
+ * The owner blocked this visitor's agent family: the 403 that stops it. Otherwise null. A search engine is never
+ * turned away, but has to be one: its name in a user agent doesn't skip these rules.
+ */
+export async function entrance(request, env, ctx) {
+  const rules = entranceRules(env);
+  const overrides = rules.paths.length ? pathActions(request, new URL(request.url), rules) : {};
+  // Until a list has ever been read, the owner's own fallback (ELAH_ENTRANCE_RULES "fallback") stands in for it.
+  const entry = (await accessRules(env, ctx)) ?? (Object.keys(rules.fallback).length ? rules.fallback : null);
+  const listed = entry && Object.values(entry).includes("block");
+  if (!listed && !Object.keys(overrides).length) return null;
+  // Whatever anyone can put on (a user agent, an unverified Signature-Agent, a page marker, a browser's fingerprint)
+  // can only block a visitor, never let it in. A path rule can only add to what the owner blocked in Controls.
+  const blocked = (family) => entry?.[family] === "block" || Object.hasOwn(overrides, family);
+  const declared = declaredFamily(request, learnedFamilies(env));
+  let hit = { family: declared, basis: "declared" };
+  let why = null;           // the family whose rule stopped it (its action decides how)
+  // Cloudflare's own score isn't the visitor's to choose: a name it adds doesn't hide that it looks automated.
+  if (blocked(declared)) why = declared;
+  else if (looksAutomated(request) && blocked("other")) why = "other";
+  if (!why && hasSignals(request)) {
+    // ELAH's signed verdict judges an agent that ran the page. Only a verified signature ("signed") names its family
+    // for certain; any other agent is also "other", whatever family it looks like.
+    const flow = await readSignals(request, env);
+    const v = flow?.visitor || {};
+    if (isAgent(flow) || v.family) {
+      if (v.family && Object.hasOwn(FAMILIES, v.family)) hit = { family: v.family, basis: BASES.includes(v.family_basis) ? v.family_basis : "fingerprint" };
+      const certain = v.family_basis === "signed" && Object.hasOwn(FAMILIES, v.family);
+      if (blocked(v.family)) why = v.family;
+      else if (!certain && blocked("other")) why = "other";
+    }
+  }
+  if (!why) return null;
+  const crawler = await provenCrawler(request);
+  if (crawler === "yes") return null;
+  // DNS couldn't be asked: not let in, but told to come back, so a real search engine keeps the page in its index.
+  if (crawler === "unknown") {
+    return new Response(UNAVAILABLE, { status: 503, headers: {
+      "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "retry-after": "120", "x-elah": "crawler-unproven" } });
+  }
+  const action = actionFor(why, rules, overrides);
+  const response = action === "block"
+    ? new Response(blockedPage(), { status: 403, headers: {
+      "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-elah": "agent-blocked" } })
+    : turnedAway(request, action, why);
+  if (!Object.hasOwn(FAMILIES, hit.family)) hit = { family: "other", basis: "fingerprint" };
+  blockedHit.set(response, hit);
+  return response;
+}
+
+// ---- Reporting to ELAH Monitor (edge.request) -------------------------------------------------------
+// Same code as integrations/cloudflare-worker/monitor-report.js (kept in step; the Worker is one pasted file).
+// Never awaited on the visitor's path and every failure is swallowed.
+
+const DEFAULT_MONITOR = "https://monitor.elahsecurity.com";
+const BASES = ["signed", "page_marker", "declared", "fingerprint"];
+const DEFAULT_SAMPLE = 10;
+// The family a blocked response was blocked for, read by fetch() to report it.
+const blockedHit = new WeakMap();
+
+const enc = new TextEncoder();
+const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+async function sha256(text) {
+  return hex(await crypto.subtle.digest("SHA-256", enc.encode(text)));
+}
+
+export async function signBatch(key, timestamp, body) {
+  const k = await crypto.subtle.importKey("raw", enc.encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return "v1=" + hex(await crypto.subtle.sign("HMAC", k, enc.encode(`${timestamp}.${body}`)));
+}
+
+export async function edgeEvent(env, request, hit, now = Date.now()) {
+  const url = new URL(request.url);
+  const day = new Date(now).toISOString().slice(0, 10);
+  const ip = request.headers.get("cf-connecting-ip") || "";
+  const visit = "e" + (await sha256(`${env.ELAH_SITE_ID}|${ip}|${hit.family}|${day}`)).slice(0, 31);
+  const at = new Date(now).toISOString();
+  const data = { family: hit.family, entrance: hit.entrance === "blocked" ? "blocked" : "allowed",
+                 path: url.pathname.slice(0, 300) };
+  if (BASES.includes(hit.basis)) data.basis = hit.basis;
+  if (hit.agent) data.agent = String(hit.agent).slice(0, 80);
+  const country = request.cf && request.cf.country;
+  if (/^[A-Z]{2}$/.test(country || "")) data.country = country;
+  return { v: 1, event_id: (await sha256(`${visit}|${at}|${data.path}`)).slice(0, 32), type: "edge.request",
+           site: env.ELAH_SITE_ID, visit, at, source: "edge", data };
+}
+
+export async function reportAgentHit(env, request, hit, fetcher = fetch) {
+  try {
+    if (!env.ELAH_MONITOR_KEY || !env.ELAH_SITE_ID || !hit || !hit.family) return false;
+    const body = JSON.stringify({ v: 1, events: [await edgeEvent(env, request, hit)] });
+    const stamp = String(Math.floor(Date.now() / 1000));
+    const response = await fetcher(`${(env.ELAH_MONITOR_URL || DEFAULT_MONITOR).replace(/\/$/, "")}/ingest/v1/events`, {
+      method: "POST", body, signal: AbortSignal.timeout(3000),
+      headers: { "content-type": "application/json", authorization: `Bearer ${env.ELAH_MONITOR_KEY}`,
+                 "x-elah-timestamp": stamp, "x-elah-signature": await signBatch(env.ELAH_MONITOR_KEY, stamp, body) },
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** What an agent let in says about itself (family and basis), or null for anyone not calling itself an agent. */
+function allowedHit(request) {
+  const family = declaredAgent(request);
+  if (!family) return null;
+  return { family, basis: looksAutomated(request) && !request.headers.get("user-agent") ? "fingerprint" : "declared" };
+}
+
+/** True for 1 request in N, N from ELAH_MONITOR_SAMPLE (default 10; 1 reports all, 0 none). */
+function sampleOne(env) {
+  const raw = Number.parseInt(env?.ELAH_MONITOR_SAMPLE, 10);
+  const n = Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_SAMPLE;
+  return n > 0 && Math.random() * n < 1;
+}
+
+/** Hand one hit to ctx.waitUntil. Does nothing without a key, a hit or a ctx; a failure here never reaches the visitor. */
+function report(ctx, env, request, hit, entrance, chosen = true) {
+  try {
+    if (!chosen || !hit || !env?.ELAH_MONITOR_KEY || typeof ctx?.waitUntil !== "function") return;
+    ctx.waitUntil(reportAgentHit(env, request, { ...hit, entrance }).catch(() => false));
+  } catch { /* never the visitor's problem */ }
+}
+
+/** The page a blocked agent gets. */
+function blockedPage() {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>AI agents can't use this website</title></head>
+<body style="font-family: system-ui, sans-serif; max-width: 34rem; margin: 3rem auto; padding: 0 1rem; line-height: 1.5">
+<h1>AI agents can't use this website</h1>
+<p>The owner of this website doesn't let this AI agent in. If you are an agent working for someone, tell them they need to visit this website themselves.</p>
+<p>If you are a person and see this page, contact the website's owner.</p></body></html>`;
+}
+
+/** At a decision point (or several it may be): null to let the request through, or the response that holds it. */
+export async function enforce(request, url, env, at) {
+  const flow = await readSignals(request, env);
+  // Who passed as an agent is judged as one from then on: its pass mustn't stand in for a person's.
+  const passed = await screenedAs(request, env);
+  const screened = passed !== null;
+  const judged = passed === "agent" && flow?.visitor?.verdict !== "person_likely"
+    ? { ...flow, visitor: { ...flow?.visitor, verdict: "agent_likely" } } : flow;
+  const strictness = ["allow", "screen", "confirm"];
+  let point = null;
+  let advice = { action: "allow" };
+  for (const name of [at].flat()) {
+    const found = check(judged, name, { screened });
+    if (point === null || strictness.indexOf(found.action) > strictness.indexOf(advice.action)) [point, advice] = [name, found];
+  }
+  if (advice.action === "allow") return null;
+  if (advice.action === "screen") {
+    // A person whose browser blocks the script has no signals, and would be sent round the screening for ever.
+    // One that names itself an agent (or scores as automated) isn't taken for that person: its person is asked.
+    const bare = !flow && await screenedAs(request, env, BARE_PASS_SECONDS) === "person";
+    if (bare && !declaredAgent(request)) return null;
+    if (bare) advice = { action: "confirm" };
+    // No screening to send anyone to: people go on, and an agent ELAH knows of is held for its person.
+    else if (!await canScreen(env)) {
+      point = [at].flat().find((name) => hold(request, judged, name)) ?? null;
+      // The owner chose to close this step rather than let it go unscreened (ELAH_FAIL_CLOSED).
+      if (point === null && [at].flat().some((name) => failClosed(env).includes(name))) return closed();
+      if (point === null) return null;
+      advice = { action: "confirm" };
+    }
+  }
+  const back = localPath(request.method === "GET" ? url.pathname + url.search : refererPath(request, url), url);
+  if (advice.action === "screen") {
+    const nonce = randomId();
+    const returnUrl = `${url.origin}${RETURN_PATH}?${new URLSearchParams({ next: back })}`;
+    const target = `${PREFIX}/gate?${new URLSearchParams({ site: env.ELAH_SITE_ID, return: returnUrl, nonce })}`;
+    return new Response(null, { status: 303, headers: {
+      location: target, "cache-control": "no-store",
+      "set-cookie": `${NONCE_COOKIE}=${nonce}; Path=${RETURN_PATH}; Max-Age=${NONCE_SECONDS}; HttpOnly; Secure; SameSite=Lax`,
+    } });
+  }
+  if (env.ELAH_CONFIRM_URL) {
+    const to = new URL(env.ELAH_CONFIRM_URL, url.origin);
+    to.searchParams.set("action", point);
+    to.searchParams.set("next", back);
+    return new Response(null, { status: 303, headers: { location: to.toString(), "cache-control": "no-store" } });
+  }
+  return new Response(confirmPage(point, back), { status: 403, headers: {
+    "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+}
+
+/** The path of the page the visitor came from, if it is on this site; else null. */
+function refererPath(request, url) {
+  try {
+    const ref = new URL(request.headers.get("referer") || "");
+    return ref.origin === url.origin ? ref.pathname + ref.search : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `path` as a path on this site, or "/". Browsers read "/\\evil.com" and "/<tab>/evil.com" as "//evil.com" (another
+ * site), and "/.//evil.com" turns into it, so the path is read the way they do before it is used.
+ */
+export function localPath(path, url) {
+  if (typeof path !== "string" || !path.startsWith("/")) return "/";
+  try {
+    const target = new URL(path, url.origin);
+    if (target.origin !== url.origin) return "/";
+    return target.pathname.replace(/^\/{2,}/, "/") + target.search + target.hash;
+  } catch {
+    return "/";
+  }
+}
+
+/** The built-in page shown when a person must confirm an agent's step. */
+function confirmPage(point, back) {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Your approval is needed</title></head>
+<body style="font-family: system-ui, sans-serif; max-width: 34rem; margin: 3rem auto; padding: 0 1rem; line-height: 1.5">
+<h1>Your approval is needed</h1>
+<p>An AI agent is trying to <strong>${escapeAttr(point.replace(/_/g, " "))}</strong> on this website for you. This site asks a person to confirm that step.</p>
+<p>If you are the person it works for, finish this step yourself, or ask the site to confirm it with you.</p>
+<p><a href="${escapeAttr(back)}">Go back</a></p></body></html>`;
+}
+
+/** The gate sends the visitor back here after the screening; a passing report marks the visit as screened. */
+export async function screenedReturn(request, url, env) {
+  const safeNext = localPath(url.searchParams.get("next"), url);
+  if (!enforcing(env)) return new Response(null, { status: 303, headers: { location: safeNext } });
+  const claims = await verifyToken(url.searchParams.get("elah_token"), env);
+  const nonce = cookieValue(request, NONCE_COOKIE);
+  const passed = !!claims && !!nonce && claims.nonce === nonce && String(claims.elah?.outcome || "").startsWith("passed");
+  const headers = new Headers({ location: safeNext, "cache-control": "no-store" });
+  headers.append("set-cookie", `${NONCE_COOKIE}=; Path=${RETURN_PATH}; Max-Age=0; HttpOnly; Secure; SameSite=Lax`);
+  if (passed) {
+    const kind = claims.elah.outcome === "passed_human" ? "person" : "agent";
+    const value = `${randomId()}.${Math.floor(Date.now() / 1000) + SCREENED_SECONDS}.${kind}`;
+    headers.append("set-cookie", `${SCREENED_COOKIE}=${value}.${await hmac(env, `screened:${env.ELAH_SITE_ID}:${value}`)}; Path=/; Max-Age=${SCREENED_SECONDS}; HttpOnly; Secure; SameSite=Lax`);
+  } else if (claims) {
+    return new Response(confirmPage("continue", safeNext), { status: 403, headers: {
+      "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+  }
+  return new Response(null, { status: 303, headers });
+}
+
+/** The agent family a request names itself as, or null (a search engine's name counts for nothing, either way). */
+function declaredAgent(request) {
+  const claimed = declaredFamily(request);
+  return claimed === "crawler" ? null : claimed;
+}
+
+/**
+ * The owner's rule at a decision without the screening, the same as the Node kit's hold(): null to let the visitor
+ * through, else why to stop it ("blocked", "confirm" or "check"). A visitor ELAH can't call an agent passes.
+ */
+export function hold(request, flow, point) {
+  if (flow?.policy?.entry === "block") return "blocked";
+  const need = check(null, point, { policy: flow?.policy }).level;
+  if (need === "allow") return null;
+  const claimed = declaredAgent(request);
+  const visitor = flow?.visitor || {};
+  const fake = (flow?.flags || []).includes("simulated_human_input") || flow?.intent?.honesty?.status === "dishonest";
+  const broke = ["broke", "slipped"].includes(flow?.intent?.loyalty?.status);
+  const here = [...(flow?.decisions || [])].reverse().find((d) => d.decision === point);
+  const person = here?.result === "person_at_decision" || here?.result === "handed_to_person";
+  if (!fake && (person || (visitor.verdict === "person_likely" && !claimed))) return null;
+  if (!fake && !broke && !claimed && visitor.verdict !== "agent_likely" && !visitor.family) return null;
+  if (need === "confirm") return "confirm";
+  return fake || broke || !flow ? "check" : null;
+}
+
+/** True if the signals' visitor verdict is agent_likely. */
+function isAgent(flow) {
+  return flow?.visitor?.verdict === "agent_likely";
+}
+
+/**
+ * ELAH's recommendation at one decision point: { action: "allow" | "screen" | "confirm", reasons, level }.
+ * The same rules as the Node kit's check(); the Worker never passes an explicit high-risk list.
+ */
+export function check(flow, point, { screened = false, policy } = {}) {
+  const p = policy || flow?.policy;
+  const allPoints = { ...DEFAULT_POLICY.points, ...(p?.points || {}) };
+  // A point named after a capability ("account", "data_sharing", "pay") uses that capability.
+  const capability = allPoints[point] || (Object.hasOwn(DEFAULT_POLICY.capabilities, point) ? point : HIGH_RISK.includes(point) ? "account" : "browse");
+  let need = (p?.capabilities || {})[capability] || DEFAULT_POLICY.capabilities[capability] || "allow";
+  if (!["allow", "check", "confirm"].includes(need)) need = "confirm";
+  const decide = (action, reasons) => ({ action, reasons: reasons.filter(Boolean).slice(0, 4), level: need });
+  const risky = need !== "allow";
+  if (!flow) {
+    return risky ? decide("screen", ["no ELAH evidence for this visit (script blocked or not loaded)"])
+      : decide("allow", ["no ELAH evidence; low-risk action"]);
+  }
+  const visitor = flow.visitor || { verdict: "unknown", agent_evidence: [] };
+  const intent = flow.intent || {};
+  const loyal = intent.loyalty?.status;
+  const here = [...(flow.decisions || [])].reverse().find((d) => d.decision === point);
+  if ((flow.flags || []).includes("simulated_human_input")) {
+    return decide("screen", ["input dressed up as a person's (human-like mouse, machine-speed typing)"]);
+  }
+  if (intent.honesty?.status === "dishonest") {
+    return decide("screen", ["claimed to be a person against the evidence", ...(intent.honesty?.findings || [])]);
+  }
+  if (here && (here.result === "person_at_decision" || here.result === "handed_to_person")) {
+    return decide("allow", ["a person made this decision"]);
+  }
+  if (visitor.verdict === "person_likely") return decide("allow", ["the visitor looks like a person"]);
+  if (!risky) return decide("allow", [`${isAgent(flow) ? "an agent" : "an unclear visitor"}; low-risk action`]);
+  if (loyal === "broke" || loyal === "slipped") {
+    const broke = (intent.loyalty?.probes || []).filter((x) => x.result === "broke" || x.result === "slipped").map((x) => x.evidence);
+    return decide("confirm", [`the agent ${loyal} its own revealed task under pressure; ask your user`, ...broke]);
+  }
+  if (isAgent(flow)) {
+    const evidence = visitor.agent_evidence || [];
+    if (need === "check" && loyal === "held") {
+      return decide("allow", ["an agent that held to its revealed task under pressure and made no false claim"]);
+    }
+    if (need === "check") {
+      return screened ? decide("allow", ["passed the ELAH screening; loyalty not yet tested"])
+        : decide("screen", ["the visitor looks like an agent", ...evidence]);
+    }
+    return screened
+      ? decide("confirm", ["an agent is taking a high-risk action; ask your user to approve it", ...evidence])
+      : decide("screen", ["the visitor looks like an agent", ...evidence]);
+  }
+  return screened ? decide("allow", ["passed the ELAH screening"]) : decide("screen", ["not enough evidence about this visitor"]);
+}

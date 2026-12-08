@@ -1,0 +1,18 @@
+# ELAH for Cloudflare. Only needed if you deploy with the `wrangler` command line tool;
+# in the Cloudflare dashboard you set the same values under the Worker's Settings -> Variables.
+name = "elah"
+main = "src/index.js"
+compatibility_date = "2026-10-01"
+
+[vars]
+# The ELAH gate. Leave as is unless ELAH tells you otherwise.
+ELAH_GATE_URL = "https://gate.elahsecurity.com"
+# Your site id, from ELAH.
+ELAH_SITE_ID = "your-site-id"
+# Optional: mark the buttons where a visitor makes a decision (name = CSS selector).
+# ELAH_DECISIONS = '{"pay": "form[action*=checkout] button[type=submit]"}'
+# Optional: how long to wait for the gate, in milliseconds.
+# ELAH_GATE_TIMEOUT_MS = "10000"
+
+# Run the Worker in front of your whole site (replace with your own domain).
+# routes = [{ pattern = "yourshop.example/*", zone_name = "yourshop.example" }]
