@@ -35,8 +35,8 @@ You need a Cloudflare account with your website on it, with the orange cloud ("P
 
 When ELAH releases a new Worker, you don't have to re-paste 56 KB. Both ways below fetch a fixed release, never "the latest": nothing at gate.elahsecurity.com can change your Worker's code after you deploy it, and your variables and secrets stay as they are. After either one, open `https://yourshop.com/elah/healthz` and press **Verify** on your site's page. **ELAH Monitor → Controls** shows the Worker version your site runs.
 
-- **Download the Worker (no command line).** Download [elah-worker.js](https://gate.elahsecurity.com/static/elah-worker.js) (this release, tag `worker-v10`, `elah-worker-10.js`) and paste it over the Worker's code, then Deploy. Replacing the code leaves the variables and secrets already on the Worker. Add your proxy key as a secret (`ELAH_PROXY_KEY`, press **Encrypt**) if the Worker is new.
-- **`wrangler`, with a checksum (for developers).** `scripts/deploy-pinned.sh 10` downloads `elah-worker-10.js` and its SHA-256 from `https://gate.elahsecurity.com/static/kit/`, refuses to continue unless they match, and only then runs `wrangler deploy --keep-vars`. Add `--dry-run` to check without deploying. The same checksum is in this repository at the tag `worker-v10` (`elah-gate/static/kit/elah-worker-10.js.sha256`); compare the two if you want proof the gate was not altered.
+- **Download the Worker (no command line).** Download [elah-worker.js](https://gate.elahsecurity.com/static/elah-worker.js) (this release, tag `worker-v11`, `elah-worker-11.js`) and paste it over the Worker's code, then Deploy. Replacing the code leaves the variables and secrets already on the Worker. Add your proxy key as a secret (`ELAH_PROXY_KEY`, press **Encrypt**) if the Worker is new.
+- **`wrangler`, with a checksum (for developers).** `scripts/deploy-pinned.sh 11` downloads `elah-worker-11.js` and its SHA-256 from `https://gate.elahsecurity.com/static/kit/`, refuses to continue unless they match, and only then runs `wrangler deploy --keep-vars`. Add `--dry-run` to check without deploying. The same checksum is in this repository at the tag `worker-v11` (`elah-gate/static/kit/elah-worker-11.js.sha256`); compare the two if you want proof the gate was not altered.
 
 Why no automatic updates: a Worker that fetched ELAH's code each time it ran would let one compromised release reach every customer's site at once. You decide when a new version goes live.
 
@@ -61,7 +61,7 @@ Buttons your site has already marked with `data-elah-decision` are left as they 
 ## Good to know
 
 - Your site must not use `/elah` for anything of its own; the Worker takes over that path.
-- This is Worker version 10 (`WORKER_VERSION`); ELAH Monitor's Controls shows the version your site runs.
+- This is Worker version 11 (`WORKER_VERSION`); ELAH Monitor's Controls shows the version your site runs.
 - **Reporting to ELAH Monitor (version 8, optional).** Set `ELAH_MONITOR_KEY` (a secret: the site key from Monitor > Sites) and the Worker tells Monitor about agents that never run the page: every request it turns away with a 403, plus a sample of the agent requests it lets in (1 in 10; change it with `ELAH_MONITOR_SAMPLE`, `1` for all, `0` for none). `ELAH_MONITOR_URL` defaults to `https://monitor.elahsecurity.com`. Events are `edge.request`, signed with the key and sent after the response (`ctx.waitUntil`); they carry no IP, cookie, query string or full user agent, and a Monitor outage never changes what a visitor gets. Without the key nothing is sent. The sender is inlined in `src/index.js` (the Worker is one pasted file); `monitor-report.js` is the same code, kept for Monitor's tests.
 - The script is served from your own address, so a Content Security Policy that allows `'self'` already allows it.
 - The ELAH cookies are set on your own domain and need HTTPS, which Cloudflare provides.
