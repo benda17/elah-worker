@@ -67,7 +67,7 @@ export const PREFIX = "/elah";
 // 10: ELAH_ENTRANCE_RULES (graduated answers, per-route rules, a cold-start fallback); the install line says ";mode=report" while
 //     watching; the list is refreshed in the background once stale; a delayed request carries x-elah-entrance: delayed.
 // 11: action rules (GET /v1/access "actions"): allow, monitor, step up or block per method and path.
-export const WORKER_VERSION = 11;
+export const WORKER_VERSION = 12;
 export const GATE_COOKIES = ["elah_gate", "elah_obs"];
 // The only visitor headers the gate gets, besides the x-elah-* ones below (same as Naviyahu's elah_proxy).
 // Signature headers carry a signed agent's identity (Web Bot Auth); the gate verifies them.
@@ -239,6 +239,7 @@ export function gateHeaders(request, env) {
   headers.set("x-elah-client-country", str(cf.country));
   // JA4 is only in request.cf on Cloudflare plans with Bot Management; elsewhere it's left empty.
   headers.set("x-elah-client-ja4", str(cf.botManagement?.ja4 ?? cf.ja4));
+  if (cf.asn != null) headers.set("x-elah-client-asn", str(cf.asn));
   headers.set("x-elah-client-authority", new URL(request.url).host);
   // Cloudflare Bot Management's own verdict, when the zone has it: score 1-99 (under 30 = likely automated).
   const bm = cf.botManagement;
