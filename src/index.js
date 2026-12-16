@@ -30,6 +30,9 @@
 //   ELAH_ENFORCE          optional, "1" to act on ELAH's recommendation at ELAH_POINTS (needs ELAH_WORKER_SECRET)
 //   ELAH_POINTS           JSON map of decision name -> "METHOD /path" (a trailing * matches the rest),
 //                         e.g. {"pay": "POST /checkout*", "export_data": "GET /account/export"}
+//   Reporting agents: with ELAH_GATE_URL, ELAH_SITE_ID and ELAH_PROXY_KEY (already set) the Worker tells the gate about each
+//   declared agent request, and the gate forwards it to Monitor: nothing more to configure. ELAH_MONITOR_KEY below is the older
+//   way, straight to Monitor, and the only way blocked requests and action rules are reported.
 //   ELAH_MONITOR_KEY      optional, a site key from ELAH Monitor > Sites (a secret): with it the Worker tells Monitor about
 //                         blocked agents and a sample of allowed ones (edge.request events); without it, nothing is sent
 //   ELAH_MONITOR_URL      optional, default https://monitor.elahsecurity.com
@@ -67,7 +70,7 @@ export const PREFIX = "/elah";
 // 10: ELAH_ENTRANCE_RULES (graduated answers, per-route rules, a cold-start fallback); the install line says ";mode=report" while
 //     watching; the list is refreshed in the background once stale; a delayed request carries x-elah-entrance: delayed.
 // 11: action rules (GET /v1/access "actions"): allow, monitor, step up or block per method and path.
-export const WORKER_VERSION = 12;
+export const WORKER_VERSION = 14;
 export const GATE_COOKIES = ["elah_gate", "elah_obs"];
 // The only visitor headers the gate gets, besides the x-elah-* ones below (same as Naviyahu's elah_proxy).
 // Signature headers carry a signed agent's identity (Web Bot Auth); the gate verifies them.
@@ -138,7 +141,7 @@ export default {
     if (slow !== undefined && !wouldBlock) {
       await sleep(slow);
       waited = true;
-      if (env?.ELAH_MONITOR_KEY) report(ctx, env, request, blockedHit.get(blocked), "allowed", sampleOne(env));
+      if (reporting(env)) report(ctx, env, request, blockedHit.get(blocked), "allowed", sampleOne(env));
       reported = true;
       blocked = null;
     }
@@ -155,7 +158,7 @@ export default {
     // An agent let in is reported on a sample (ELAH_MONITOR_SAMPLE), by what the request itself says; one an action
     // rule watches ("monitor") is always reported.
     const watched = action?.outcome === "monitor";
-    if (!reported && env?.ELAH_MONITOR_KEY) {
+    if (!reported && reporting(env)) {
       report(ctx, env, request, (wouldBlock && blockedHit.get(blocked)) || (action?.hit ?? allowedHit(request)), "allowed",
              watched || sampleOne(env));
     }
@@ -1052,6 +1055,8 @@ export function learnedActions(env) {
 /** Forget the cached entrance lists (for tests). */
 export function clearAccessCache() {
   accessCache.clear();
+  visitReported.clear();
+  edgeReported.clear();
 }
 
 /** True when the owner set ELAH_ENTRANCE_MODE to "report": watch first, block nothing. Any other value blocks. */
@@ -1595,12 +1600,13 @@ export async function verifyAgent(request, url, families) {
       const expires = /;\s*expires=(\d+)/.exec(params)?.[1];
       const alg = /;\s*alg="([^"]*)"/.exec(params)?.[1];
       const now = Date.now() / 1000;
-      if (!value || !keyId || !created || (alg && alg.toLowerCase() !== "ed25519")) continue;
-      if (created > now + WBA_SKEW_SECONDS || now - created > WBA_MAX_AGE_SECONDS || (expires && Number(expires) <= now)) continue;
+      if (!value || !keyId || !created || !expires || (alg && alg.toLowerCase() !== "ed25519")) continue;
+      if (created > now + WBA_SKEW_SECONDS || now - created > WBA_MAX_AGE_SECONDS || Number(expires) <= now) continue;
 
       let agent = request.headers.get("signature-agent") || "";
       const lines = [];
       const covered = [];
+      const coveredIds = [];
       let readable = true;
       for (const [component, name, extra] of list[1].matchAll(/"([^"]+)"((?:;[a-z]+(?:="[^"]*")?)*)/g)) {
         const key = /^;key="([^"]*)"$/.exec(extra)?.[1];
@@ -1615,9 +1621,20 @@ export async function verifyAgent(request, url, families) {
         } else found = request.headers.get(name)?.trim() ?? null;
         if (found === null) readable = false;
         covered.push(name);
+        coveredIds.push(component);
         lines.push(`${component}: ${found}`);
       }
-      if (!readable || !covered.includes("@authority")) continue;
+      if (!readable || (!covered.includes("@authority") && !covered.includes("@target-uri"))) continue;
+
+      const claim = request.headers.get("signature-agent") || "";
+      if (claim.trim().startsWith('"')) {
+        if (!coveredIds.includes('"signature-agent"')) continue;
+        agent = claim;
+      } else {
+        const member = members(claim).get(label);
+        if (!member || !coveredIds.includes(`"signature-agent";key="${label}"`)) continue;
+        agent = member;
+      }
 
       const origin = /"(https:\/\/[^"]+)"/.exec(agent)?.[1];
       if (!origin) continue;
@@ -1636,6 +1653,45 @@ export async function verifyAgent(request, url, families) {
   return null;
 }
 
+// Generated from elah-gate/elah_gate/vendor_ips.json; do not fetch vendor ranges on a request.
+const VENDOR_IPS = {"fetched":{"adsbot":1796165690,"ccbot":1796165692,"chatgpt-user":1796165690,"claude-agent":1796165691,"claude-bots":1796165690,"google-agent":1796165691,"gptbot":1796165689,"mistralai-index":1796165691,"mistralai-user":1796165691,"perplexity-user":1796165691,"perplexitybot":1796165691,"searchbot":1796165689},"lists":{"adsbot":["130.131.229.128/25","20.168.90.128/25"],"ccbot":["2600:1f28:365:8000::/56","3.41.188.32/29","18.97.9.168/29","18.97.14.80/29","18.97.14.88/30"],"chatgpt-user":["104.208.184.192/28","104.210.139.192/28","104.210.139.224/28","104.210.140.16/28","104.44.128.240/28","128.85.198.32/28","13.65.138.112/28","13.67.72.16/28","13.71.2.208/28","13.76.116.80/28","13.76.32.208/28","13.78.76.112/28","13.83.167.128/28","13.83.237.176/28","132.196.82.48/28","134.138.52.128/28","134.138.52.16/28","134.138.52.64/28","134.138.52.96/28","134.138.57.176/28","134.138.57.64/28","134.138.57.80/28","134.138.58.32/28","134.149.233.80/28","134.33.102.192/28","135.116.136.160/28","135.116.84.112/28","135.119.98.112/28","135.13.64.240/28","135.220.73.208/28","135.220.73.240/28","135.222.99.32/28","135.233.181.16/28","135.237.131.208/28","135.237.133.48/28","137.135.191.176/28","138.91.46.96/28","145.132.136.96/28","158.158.103.32/28","158.158.5.32/28","158.158.7.32/28","168.63.252.240/28","172.132.67.96/28","172.134.248.0/28","172.134.248.16/28","172.162.248.64/28","172.170.1.80/28","172.170.225.0/28","172.170.241.80/28","172.172.206.48/28","172.175.152.224/28","172.178.140.144/28","172.178.141.112/28","172.178.141.128/28","172.183.143.224/28","172.183.222.128/28","172.192.112.208/28","172.197.160.192/28","172.197.163.32/28","172.197.202.176/28","172.197.203.16/28","172.198.161.128/28","172.198.52.224/28","172.198.52.240/28","172.198.58.176/28","172.198.78.192/28","172.198.79.112/28","172.199.137.80/28","172.202.52.96/28","172.204.18.48/28","172.204.28.224/28","172.204.29.176/28","172.204.29.192/28","172.204.96.80/28","172.205.189.192/28","172.206.38.240/28","172.207.1.32/28","172.212.172.160/28","172.212.231.112/28","172.212.231.96/28","172.215.215.32/28","191.232.238.96/28","191.233.197.0/28","191.233.199.160/28","191.234.167.144/28","191.235.99.160/28","191.237.249.64/28","20.102.212.144/28","20.113.211.112/28","20.113.225.112/28","20.118.254.192/28","20.118.254.208/28","20.118.254.224/28","20.118.254.240/28","20.125.112.224/28","20.125.144.144/28","20.15.237.208/28","20.161.75.208/28","20.165.109.32/28","20.168.7.192/28","20.169.118.16/28","20.169.73.32/28","20.169.73.64/28","20.169.78.128/28","20.169.78.160/28","20.169.78.192/28","20.169.78.48/28","20.169.78.64/28","20.169.86.224/28","20.169.86.240/28","20.17.108.192/28","20.170.184.16/28","20.170.184.32/28","20.170.184.48/28","20.170.184.64/28","20.170.184.80/28","20.172.29.32/28","20.189.206.112/28","20.192.5.176/28","20.194.1.0/28","20.195.206.224/28","20.195.206.240/28","20.196.213.160/28","20.196.92.176/28","20.197.251.144/28","20.199.211.160/28","20.199.242.0/28","20.199.243.192/28","20.200.212.240/28","20.203.190.208/28","20.204.112.64/28","20.206.101.192/28","20.206.103.80/28","20.208.196.80/28","20.210.211.192/28","20.212.62.208/28","20.215.187.208/28","20.215.219.128/28","20.215.219.160/28","20.215.219.208/28","20.218.30.240/28","20.218.31.128/28","20.218.47.192/28","20.218.47.208/28","20.218.47.224/28","20.218.47.240/28","20.219.161.192/28","20.219.184.96/28","20.219.29.208/28","20.219.30.112/28","20.219.71.192/28","20.221.78.80/28","20.222.28.96/28","20.222.36.192/28","20.222.59.224/28","20.226.108.176/28","20.227.140.32/28","20.228.106.176/28","20.235.167.48/28","20.235.87.224/28","20.24.18.144/28","20.24.189.176/28","20.249.63.208/28","20.250.136.64/28","20.250.6.128/28","20.254.201.208/28","20.41.226.160/28","20.45.178.144/28","20.52.118.0/28","20.55.229.144/28","20.56.38.160/28","20.57.199.192/28","20.59.229.32/28","20.63.180.96/28","20.63.221.64/28","20.65.156.80/28","20.65.170.144/28","20.68.151.224/28","20.70.48.32/28","20.78.100.240/28","20.78.130.48/28","20.78.132.48/28","20.78.197.96/28","20.80.77.144/28","20.83.243.176/28","20.83.39.160/28","20.89.220.64/28","20.98.18.80/28","23.101.217.176/28","23.102.140.144/28","23.102.141.32/28","23.98.142.176/28","23.98.186.176/28","23.98.186.192/28","23.98.186.64/28","23.98.186.96/28","4.151.119.48/28","4.151.71.176/28","4.184.61.192/28","4.189.118.208/28","4.189.119.48/28","4.193.45.192/28","4.197.115.112/28","4.197.22.112/28","4.197.64.0/28","4.197.64.16/28","4.197.64.48/28","4.197.64.64/28","4.201.102.32/28","4.201.102.48/28","4.201.102.96/28","4.201.232.64/28","4.201.52.48/28","4.201.58.144/28","4.201.67.144/28","4.201.67.32/28","4.205.128.176/28","4.205.27.128/28","4.218.24.64/28","4.226.200.16/28","4.226.226.32/28","4.228.101.112/28","4.232.94.208/28","40.116.73.208/28","40.119.36.240/28","40.124.155.160/28","40.124.161.0/28","40.124.164.32/28","40.124.218.208/28","40.124.218.224/28","40.124.227.208/28","40.124.234.176/28","40.124.249.160/28","40.124.249.176/28","40.67.164.144/28","40.74.200.208/28","40.74.202.80/28","40.81.234.144/28","40.81.67.96/28","40.84.221.208/28","40.84.221.224/28","48.210.238.0/28","48.215.128.176/28","48.215.128.192/28","48.221.184.80/28","48.221.184.96/28","48.221.40.176/28","51.107.73.176/28","51.116.2.80/28","51.116.221.96/28","51.142.84.16/28","51.57.0.96/28","51.57.158.112/28","51.57.158.128/28","51.57.158.144/28","51.57.158.96/28","51.57.163.16/28","51.57.163.32/28","51.59.24.64/28","51.59.24.80/28","51.59.48.80/28","51.8.155.112/28","51.8.155.48/28","52.141.1.0/28","52.141.1.208/28","52.141.20.16/28","52.147.52.144/28","52.148.129.32/28","52.148.4.16/28","52.156.77.144/28","52.159.227.32/28","52.159.249.96/28","52.161.49.96/28","52.165.212.48/28","52.172.129.160/28","52.173.219.112/28","52.173.219.96/28","52.173.221.16/28","52.173.221.176/28","52.173.221.208/28","52.173.234.16/28","52.173.234.80/28","52.173.235.0/28","52.176.139.64/28","52.183.217.240/28","52.190.137.144/28","52.190.137.16/28","52.190.139.48/28","52.190.142.64/28","52.190.190.16/28","52.190.251.112/28","52.225.75.208/28","52.231.30.48/28","52.231.34.176/28","52.231.39.144/28","52.231.50.64/28","52.236.94.144/28","52.241.146.208/28","52.242.132.224/28","52.242.132.240/28","52.248.46.224/28","52.253.140.64/28","52.255.109.144/28","52.255.109.80/28","52.255.109.96/28","52.255.111.0/28","52.255.111.80/28","57.153.213.64/28","57.154.174.112/28","57.154.175.0/28","57.154.187.32/28","68.154.28.96/28","68.220.57.64/28","68.221.180.96/28","68.221.77.176/28","70.153.189.192/28","70.153.32.16/28","70.153.32.32/28","70.153.87.224/28","70.156.152.96/28","74.152.51.224/28","74.152.65.144/28","74.152.67.176/28","74.159.127.128/28","74.159.51.96/28","74.159.8.16/28","74.161.200.96/28","74.224.217.64/28","74.226.253.160/28","74.248.37.160/28","74.7.104.240/28","74.7.108.96/28","74.7.35.112/28","74.7.35.48/28","74.7.36.128/28","74.7.36.144/28","74.7.36.224/28","74.7.36.64/28","74.7.36.80/28","74.7.36.96/28","85.211.128.16/28","85.211.128.32/28","9.129.0.0/16","9.160.107.112/28","9.160.107.48/28","9.160.128.16/28","9.160.128.64/28","9.160.163.128/28","9.160.34.144/28","9.160.36.16/28","9.160.96.16/28","9.163.101.48/28","9.205.128.32/28","9.205.128.48/28","9.205.25.128/28","9.205.30.128/28","9.205.30.144/28","9.205.30.176/28","9.205.8.48/28","9.205.8.64/28","9.205.93.224/28","9.205.93.240/28","9.205.94.0/28","9.205.94.144/28","9.223.181.208/28","9.234.96.192/28","9.234.97.96/28"],"claude-agent":["136.71.21.147/32","34.31.25.14/32","34.67.187.248/32","34.71.122.171/32","34.70.177.231/32","34.66.255.143/32","34.68.65.207/32","34.171.207.92/32","34.60.73.195/32","153.61.208.16/32"],"claude-bots":["216.73.216.0/22","34.162.230.222/32","34.162.244.71/32","34.162.191.81/32","34.162.86.102/32","136.79.143.251/32","136.83.20.215/32","34.162.111.78/32","34.162.90.102/32","34.162.27.34/32","34.152.124.140/32","34.153.21.190/32","34.186.252.4/32","34.162.153.71/32"],"google-agent":["2001:4860:c::/124","2001:4860:c::10/124","2001:4860:c::20/124","2001:4860:c::30/124","2001:4860:c::40/124","2001:4860:c::50/124","2001:4860:c::60/124","2001:4860:c::70/124","136.121.16.0/24","136.121.24.0/21","136.121.40.0/21","136.122.0.0/16","74.125.232.0/28","74.125.232.112/28","74.125.232.16/28","74.125.232.32/28","74.125.232.48/28","74.125.232.64/28","74.125.232.80/28","74.125.232.96/28"],"gptbot":["132.196.86.0/24","172.182.202.0/25","172.182.207.0/25","20.125.66.80/28","20.171.206.0/24","20.171.207.0/24","4.227.36.0/25","52.230.152.0/24","74.7.175.128/25","74.7.227.0/25","74.7.227.128/25","74.7.228.0/25","74.7.230.0/25","74.7.241.0/25","74.7.241.128/25","74.7.242.0/25","74.7.243.128/25","74.7.244.0/25"],"mistralai-index":["135.225.57.92/32","20.240.192.194/32"],"mistralai-user":["20.240.160.161/32","20.240.160.1/32","20.240.194.83/32","51.12.243.114/32"],"perplexity-user":["18.97.43.80/32","18.97.43.81/32","18.97.43.82/32","18.97.43.83/32","18.97.43.84/32","18.97.43.85/32","18.97.43.86/32","18.97.43.87/32","34.193.163.52/32","44.208.221.197/32"],"perplexitybot":["107.20.236.150/32","18.210.92.235/32","18.97.1.228/32","18.97.9.100/32","18.97.9.101/32","18.97.9.102/32","18.97.9.103/32","18.97.9.96/32","18.97.9.97/32","18.97.9.98/32","18.97.9.99/32","3.222.232.239/32","3.224.62.45/32","3.41.218.160/32","3.41.218.161/32","3.41.218.162/32","3.41.218.163/32","3.41.218.164/32","3.41.218.165/32","3.41.218.166/32","3.41.218.167/32"],"searchbot":["104.210.140.128/28","13.66.216.176/28","135.234.64.0/24","172.182.193.224/28","172.182.193.80/28","172.182.194.144/28","172.182.194.32/28","172.182.195.48/28","172.182.209.208/28","172.182.211.192/28","172.182.213.192/28","172.182.224.0/28","172.203.190.112/28","172.203.190.128/28","172.203.190.80/28","20.14.99.96/28","20.168.18.32/28","20.169.6.224/28","20.169.7.48/28","20.169.77.0/25","20.171.123.64/28","20.171.53.224/28","20.25.151.224/28","20.42.10.176/28","23.102.145.48/28","4.227.36.0/25","40.67.175.0/25","40.90.214.16/28","51.8.102.0/24","74.7.175.128/25","74.7.228.0/25","74.7.228.128/25","74.7.229.0/25","74.7.229.128/25","74.7.230.0/25","74.7.241.128/25","74.7.242.128/25","74.7.243.0/25","74.7.244.0/25"]},"sources":{"adsbot":"https://openai.com/adsbot.json","ccbot":"https://index.commoncrawl.org/ccbot.json","chatgpt-user":"https://openai.com/chatgpt-user.json","claude-agent":"https://claude.com/.well-known/sail","claude-bots":"https://claude.com/crawling/bots.json","google-agent":"https://developers.google.com/static/crawling/ipranges/user-triggered-agents.json","gptbot":"https://openai.com/gptbot.json","mistralai-index":"https://mistral.ai/mistralai-index-ips.json","mistralai-user":"https://mistral.ai/mistralai-user-ips.json","perplexity-user":"https://www.perplexity.ai/perplexity-user.json","perplexitybot":"https://www.perplexity.ai/perplexitybot.json","searchbot":"https://openai.com/searchbot.json"}};
+const VENDOR_SOURCES = {"gptbot":["openai","gptbot"],"oai-searchbot":["openai","searchbot"],"chatgpt-user":["openai","chatgpt-user"],"oai-adsbot":["openai","adsbot"],"claudebot":["anthropic","claude-bots"],"claude-user":["anthropic","claude-bots"],"claude-searchbot":["anthropic","claude-bots"],"claude-agent":["anthropic","claude-agent"],"perplexitybot":["perplexity","perplexitybot"],"perplexity-user":["perplexity","perplexity-user"],"google-agent":["google","google-agent"],"mistralai-user":["mistral","mistralai-user"],"mistralai-index":["mistral","mistralai-index"],"ccbot":["other","ccbot"]};
+
+function ipNumber(value) {
+  const v4 = value.split(".");
+  if (v4.length === 4 && v4.every((x) => /^\d{1,3}$/.test(x) && Number(x) <= 255))
+    return [v4.reduce((n, x) => (n << 8n) | BigInt(x), 0n), 32];
+  if (!/^[0-9a-f:]+$/i.test(value) || !value.includes(":")) return null;
+  const halves = value.toLowerCase().split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves[1] ? halves[1].split(":") : [];
+  const missing = 8 - left.length - right.length;
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+  const groups = [...left, ...Array(missing).fill("0"), ...right];
+  if (!groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return null;
+  return [groups.reduce((n, g) => (n << 16n) | BigInt(`0x${g}`), 0n), 128];
+}
+
+function verifiedFamily(userAgent, address, now = Date.now()) {
+  const ip = ipNumber(String(address || ""));
+  if (!ip) return null;
+  const ua = String(userAgent || "").toLowerCase();
+  for (const [token, [family, list]] of Object.entries(VENDOR_SOURCES)) {
+    if (!ua.includes(token) || (now / 1000) - Number(VENDOR_IPS.fetched[list] || 0) > 30 * 86400) continue;
+    for (const cidr of VENDOR_IPS.lists[list] || []) {
+      const [raw, prefixText] = cidr.split("/");
+      const network = ipNumber(raw);
+      if (!network || network[1] !== ip[1]) continue;
+      const prefix = Number(prefixText ?? network[1]);
+      if (prefix < 0 || prefix > ip[1]) continue;
+      const shift = BigInt(ip[1] - prefix);
+      if ((ip[0] >> shift) === (network[0] >> shift)) return family;
+    }
+  }
+  return null;
+}
+
 // ---- Reporting to ELAH Monitor (edge.request) -------------------------------------------------------
 // Same code as integrations/cloudflare-worker/monitor-report.js (kept in step; the Worker is one pasted file).
 // Never awaited on the visitor's path and every failure is swallowed.
@@ -1643,6 +1699,8 @@ export async function verifyAgent(request, url, families) {
 const DEFAULT_MONITOR = "https://monitor.elahsecurity.com";
 const BASES = ["signed", "page_marker", "declared", "fingerprint"];
 const DEFAULT_SAMPLE = 10;
+const visitReported = new Map();
+const edgeReported = new Map();
 // The family a blocked response was blocked for, read by fetch() to report it.
 const blockedHit = new WeakMap();
 
@@ -1659,9 +1717,7 @@ export async function signBatch(key, timestamp, body) {
 
 export async function edgeEvent(env, request, hit, now = Date.now()) {
   const url = new URL(request.url);
-  const day = new Date(now).toISOString().slice(0, 10);
-  const ip = request.headers.get("cf-connecting-ip") || "";
-  const visit = "e" + (await sha256(`${env.ELAH_SITE_ID}|${ip}|${hit.family}|${day}`)).slice(0, 31);
+  const visit = await edgeVisit(env, request, now);
   const at = new Date(now).toISOString();
   const data = { family: hit.family, entrance: hit.entrance === "blocked" ? "blocked" : "allowed",
                  path: url.pathname.slice(0, 300) };
@@ -1669,19 +1725,122 @@ export async function edgeEvent(env, request, hit, now = Date.now()) {
   if (hit.agent) data.agent = String(hit.agent).slice(0, 80);
   const country = request.cf && request.cf.country;
   if (/^[A-Z]{2}$/.test(country || "")) data.country = country;
-  return { v: 1, event_id: (await sha256(`${visit}|${at}|${data.path}`)).slice(0, 32), type: "edge.request",
+  const slot = Number.parseInt((await sha256(data.path)).slice(0, 8), 16) % 8;
+  return { v: 1, event_id: (await sha256(`${visit}|edge|${slot}`)).slice(0, 32), type: "edge.request",
            site: env.ELAH_SITE_ID, visit, at, source: "edge", data };
 }
 
-export async function reportAgentHit(env, request, hit, fetcher = fetch) {
+async function edgeVisit(env, request, now) {
+  const ip = request.headers.get("cf-connecting-ip") || "";
+  const ua = request.headers.get("user-agent") || "";
+  const key = await crypto.subtle.importKey("raw", enc.encode(env.ELAH_MONITOR_KEY),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return "e" + hex(await crypto.subtle.sign("HMAC", key,
+    enc.encode(`${env.ELAH_SITE_ID}|${ip}|${ua}|${Math.floor(now / 1_800_000)}`))).slice(0, 31);
+}
+
+/** Send one declared request fact per path slot. Signature verification runs only inside waitUntil. */
+export async function declaredVisitEvent(env, request, now = Date.now()) {
+  try {
+    if (!env.ELAH_MONITOR_KEY || !env.ELAH_SITE_ID) return null;
+    const ua = request.headers.get("user-agent") || "";
+    if (crawlerName(request)) return null;
+    const family = declaredAgent(request);
+    if (!family) return null;
+    const url = new URL(request.url);
+    const path = url.pathname.split("/").map((part) => /\d{5,}|@/.test(part) ? ":id" : part).join("/").slice(0, 200);
+    const visit = await edgeVisit(env, request, now);
+    const signatureSet = request.headers.has("signature-agent") && request.headers.has("signature")
+      && request.headers.has("signature-input");
+    const slot = Number.parseInt((await sha256(`${path}|${Number(signatureSet)}`)).slice(0, 8), 16) % 8;
+    const eventId = (await sha256(`${visit}|visit|${slot}`)).slice(0, 32);
+    if (visitReported.has(eventId)) return null;
+    const signatureAgent = request.headers.has("signature-agent");
+    const signature = request.headers.has("signature");
+    const signatureInput = request.headers.has("signature-input");
+    const signed = signatureAgent && signature && signatureInput && await verifyAgent(request, url, [family]) === family;
+    const data = { agent: family, family, basis: signed ? "signed" : "declared", signed,
+      verified_ip: verifiedFamily(ua, request.headers.get("cf-connecting-ip"), now) === family,
+      entry: path, signature_agent_present: signatureAgent, signature_present: signature,
+      signature_input_present: signatureInput };
+    if (/^[A-Z]{2}$/.test(request.cf?.country || "")) data.country = request.cf.country;
+    return { v: 1, event_id: eventId, type: "visit.started", site: env.ELAH_SITE_ID, visit,
+      at: new Date(now).toISOString(), source: "edge", data };
+  } catch { return null; }
+}
+
+export async function reportAgentHit(env, request, hit, fetcher = fetch, includeEdge = true) {
   try {
     if (!env.ELAH_MONITOR_KEY || !env.ELAH_SITE_ID || !hit || !hit.family) return false;
-    const body = JSON.stringify({ v: 1, events: [await edgeEvent(env, request, hit)] });
+    const events = [];
+    if (includeEdge) {
+      const edge = await edgeEvent(env, request, hit);
+      if (!edgeReported.has(edge.event_id)) events.push(edge);
+    }
+    const declared = await declaredVisitEvent(env, request);
+    if (declared) events.push(declared);
+    if (!events.length) return false;
+    if (edgeReported.size >= 4096) edgeReported.clear();
+    if (visitReported.size >= 4096) visitReported.clear();
+    for (const event of events) (event.type === "edge.request" ? edgeReported : visitReported).set(event.event_id, Date.now());
+    const body = JSON.stringify({ v: 1, events });
     const stamp = String(Math.floor(Date.now() / 1000));
     const response = await fetcher(`${(env.ELAH_MONITOR_URL || DEFAULT_MONITOR).replace(/\/$/, "")}/ingest/v1/events`, {
       method: "POST", body, signal: AbortSignal.timeout(3000),
       headers: { "content-type": "application/json", authorization: `Bearer ${env.ELAH_MONITOR_KEY}`,
                  "x-elah-timestamp": stamp, "x-elah-signature": await signBatch(env.ELAH_MONITOR_KEY, stamp, body) },
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether this install reports agents at all: to the gate with its proxy key (the usual way, nothing new to configure),
+ *  or straight to Monitor with ELAH_MONITOR_KEY (the older way). */
+function reporting(env) {
+  return Boolean(env?.ELAH_SITE_ID && (env.ELAH_MONITOR_KEY || (env.ELAH_PROXY_KEY && env.ELAH_GATE_URL)));
+}
+
+/** Tell the gate about one declared agent request (POST /v1/agent-report with the site's proxy key). The gate rebuilds
+ *  the Monitor event and sends it with its own key. Never sends an address, user agent, cookie or query (a signed request passes its Signature headers, which only prove who signed, for the gate to verify, never on to Monitor):
+ *  the visit is a keyed hash. Never throws. */
+export async function reportViaGate(env, request, hit, fetcher = fetch, now = Date.now()) {
+  try {
+    if (!env?.ELAH_SITE_ID || !env.ELAH_PROXY_KEY || !env.ELAH_GATE_URL || !hit?.family || crawlerName(request)) return false;
+    const url = new URL(request.url);
+    const path = url.pathname.split("/").map((part) => /\d{5,}|@/.test(part) ? ":id" : part).join("/").slice(0, 200);
+    const ip = request.headers.get("cf-connecting-ip") || "";
+    const ua = request.headers.get("user-agent") || "";
+    const key = await crypto.subtle.importKey("raw", enc.encode(env.ELAH_PROXY_KEY), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const visit = "e" + hex(await crypto.subtle.sign("HMAC", key,
+      enc.encode(`${env.ELAH_SITE_ID}|${ip}|${ua}|${Math.floor(now / 1_800_000)}`))).slice(0, 31);
+    const signatureAgent = request.headers.has("signature-agent");
+    const signature = request.headers.has("signature");
+    const signatureInput = request.headers.has("signature-input");
+    const slot = Number.parseInt((await sha256(`${path}|${Number(signatureAgent && signature && signatureInput)}`)).slice(0, 8), 16) % 8;
+    const id = `${visit}|gate|${slot}`;
+    if (visitReported.has(id)) return false;
+    if (visitReported.size >= 4096) visitReported.clear();
+    visitReported.set(id, now);
+    const signedHeaders = signatureAgent && signature && signatureInput;
+    const fact = { visit, family: hit.family, entry: path, signed: false, basis: "declared",
+      verified_ip: verifiedFamily(ua, request.headers.get("cf-connecting-ip"), now) === hit.family,
+      signature_agent_present: signatureAgent, signature_present: signature, signature_input_present: signatureInput,
+      mode: "invisible" };
+    if (/^[A-Z]{2}$/.test(request.cf?.country || "")) fact.country = request.cf.country;
+    // The request's own Web Bot Auth headers (they only prove who signed) with the host, path and method they were made
+    // for: the gate checks the signature itself, so "signed" doesn't rest on this install's word.
+    if (signedHeaders) {
+      const cut = (name) => String(request.headers.get(name)).slice(0, 1000);
+      fact.sig = { signature: cut("signature"), signature_input: cut("signature-input"), signature_agent: cut("signature-agent"),
+                   authority: url.host, path: url.pathname, method: request.method };
+    }
+    const gate = String(env.ELAH_GATE_URL).replace(/\/+$/, "");
+    const response = await fetcher(`${gate}/v1/agent-report?site=${encodeURIComponent(env.ELAH_SITE_ID)}`, {
+      method: "POST", body: JSON.stringify(fact), signal: AbortSignal.timeout(3000),
+      headers: { "content-type": "application/json", "x-elah-site": env.ELAH_SITE_ID,
+                 "x-elah-proxy-key": String(env.ELAH_PROXY_KEY).trim() },
     });
     return response.ok;
   } catch {
@@ -1706,8 +1865,11 @@ function sampleOne(env) {
 /** Hand one hit to ctx.waitUntil. Does nothing without a key, a hit or a ctx; a failure here never reaches the visitor. */
 function report(ctx, env, request, hit, entrance, chosen = true) {
   try {
-    if (!chosen || !hit || !env?.ELAH_MONITOR_KEY || typeof ctx?.waitUntil !== "function") return;
-    ctx.waitUntil(reportAgentHit(env, request, { ...hit, entrance }).catch(() => false));
+    if (!hit || !reporting(env) || typeof ctx?.waitUntil !== "function") return;
+    if (env.ELAH_MONITOR_KEY) ctx.waitUntil(reportAgentHit(env, request, { ...hit, entrance }, fetch, chosen).catch(() => false));
+    // Through the gate every declared request is reported (one per path slot per visit, and the gate caps each site), so a
+    // short fetch is not lost to sampling.
+    else ctx.waitUntil(reportViaGate(env, request, hit).catch(() => false));
   } catch { /* never the visitor's problem */ }
 }
 
