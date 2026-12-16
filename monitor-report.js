@@ -1,6 +1,6 @@
 // ELAH Monitor edge reporting: tell Monitor about an agent request the Worker saw (ELAH MONITOR follow-ups 2026-12).
 //
-// Standalone copy: the same code is inlined in src/index.js (Worker 8, ELAH-128), since the Worker is one pasted file.
+// Standalone edge.request sender used by Monitor's contract test. The Worker also sends visit.started.
 // Agents that never run the page's JavaScript (fetchers, crawlers) and requests the Worker turns away (403 by the
 // site's Controls) otherwise never reach Monitor. Each hit becomes one `edge.request` event (contract v1, source
 // "edge"), signed with the site's Monitor ingest key, the same way the Gate signs its batches:
@@ -8,8 +8,7 @@
 //
 // Needs two Worker secrets: ELAH_MONITOR_KEY (a site key from Monitor > Sites) and ELAH_SITE_ID. ELAH_MONITOR_URL
 // defaults to https://monitor.elahsecurity.com. Without a key it does nothing. It never sends an IP address, a
-// cookie, a query string or a full user agent: the visit id is a hash of the IP, family and day, so one agent's
-// requests on one day fold into one Monitor session.
+// cookie, a query string or a full user agent: a keyed IP/UA hash groups a half-hour session.
 //
 // Use: ctx.waitUntil(reportAgentHit(env, request, { family, basis, entrance, agent })) - never awaited on the
 // visitor's path, and every failure is swallowed (Monitor being down must never break the site).
@@ -31,9 +30,12 @@ export async function signBatch(key, timestamp, body) {
 
 export async function edgeEvent(env, request, hit, now = Date.now()) {
   const url = new URL(request.url);
-  const day = new Date(now).toISOString().slice(0, 10);
   const ip = request.headers.get("cf-connecting-ip") || "";
-  const visit = "e" + (await sha256(`${env.ELAH_SITE_ID}|${ip}|${hit.family}|${day}`)).slice(0, 31);
+  const ua = request.headers.get("user-agent") || "";
+  const key = await crypto.subtle.importKey("raw", enc.encode(env.ELAH_MONITOR_KEY),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const visit = "e" + hex(await crypto.subtle.sign("HMAC", key,
+    enc.encode(`${env.ELAH_SITE_ID}|${ip}|${ua}|${Math.floor(now / 1_800_000)}`))).slice(0, 31);
   const at = new Date(now).toISOString();
   const data = { family: hit.family, entrance: hit.entrance === "blocked" ? "blocked" : "allowed",
                  path: url.pathname.slice(0, 300) };
@@ -41,7 +43,8 @@ export async function edgeEvent(env, request, hit, now = Date.now()) {
   if (hit.agent) data.agent = String(hit.agent).slice(0, 80);
   const country = request.cf && request.cf.country;
   if (/^[A-Z]{2}$/.test(country || "")) data.country = country;
-  return { v: 1, event_id: (await sha256(`${visit}|${at}|${data.path}`)).slice(0, 32), type: "edge.request",
+  const slot = Number.parseInt((await sha256(data.path)).slice(0, 8), 16) % 8;
+  return { v: 1, event_id: (await sha256(`${visit}|edge|${slot}`)).slice(0, 32), type: "edge.request",
            site: env.ELAH_SITE_ID, visit, at, source: "edge", data };
 }
 

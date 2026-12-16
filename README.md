@@ -11,7 +11,7 @@ Add ELAH to your website without touching its code. This is a small Cloudflare W
 - **Optionally marks your decision buttons**, such as your checkout's "Pay" button, so ELAH knows which clicks matter most.
 - **Never gets in the way.** Everything else reaches your site exactly as before. If ELAH is down, or no longer screens your site, your site keeps working, decision points included: people go on, agents ELAH knows of are still held there, and only the `/elah` addresses show "unavailable".
 
-On its own it blocks no one: it turns away only the AI agent families you block in ELAH Monitor → Controls (any plan, Free included), and holds agents at decisions only if you turn that on (`ELAH_ENFORCE`, in `integrations/INSTALL.md`). Otherwise ELAH reports what it saw, and your site decides what to do. Ask ELAH how you'd like to receive the results.
+On its own it blocks no one: it turns away only the AI agent families you block in ELAH Monitor → Controls (any plan, Free included), and holds agents at decisions only if you turn that on (`ELAH_ENFORCE`). Otherwise ELAH reports what it saw, and your site decides what to do.
 
 ## Setup in 5 steps
 
@@ -24,7 +24,7 @@ You need a Cloudflare account with your website on it, with the orange cloud ("P
    - `ELAH_GATE_URL` = `https://gate.elahsecurity.com`
    - `ELAH_SITE_ID` = the ID from step 1
 
-   and one secret (press **Encrypt**): `ELAH_PROXY_KEY` = your proxy key (`elahpk_…`, on your site's page at gate.elahsecurity.com). It shows ELAH the requests really come through your Worker; see [INSTALL.md](../INSTALL.md).
+   and one secret (press **Encrypt**): `ELAH_PROXY_KEY` = your proxy key (`elahpk_…`, on your site's page at gate.elahsecurity.com). It shows ELAH the requests really come through your Worker.
 5. **Put it in front of your site.** Under **Settings → Domains & Routes → Add → Route**, enter `yourshop.com/*` (and `www.yourshop.com/*` if you use it) and pick your domain as the zone.
 
 **Check it works:** open `https://yourshop.com/elah/static/elah.js`. You should see code. Then open any page of your site, view its source, and look for `elah.js` near the bottom.
@@ -35,8 +35,8 @@ You need a Cloudflare account with your website on it, with the orange cloud ("P
 
 When ELAH releases a new Worker, you don't have to re-paste 56 KB. Both ways below fetch a fixed release, never "the latest": nothing at gate.elahsecurity.com can change your Worker's code after you deploy it, and your variables and secrets stay as they are. After either one, open `https://yourshop.com/elah/healthz` and press **Verify** on your site's page. **ELAH Monitor → Controls** shows the Worker version your site runs.
 
-- **Download the Worker (no command line).** Download [elah-worker.js](https://gate.elahsecurity.com/static/elah-worker.js) (this release, tag `worker-v12`, `elah-worker-12.js`) and paste it over the Worker's code, then Deploy. Replacing the code leaves the variables and secrets already on the Worker. Add your proxy key as a secret (`ELAH_PROXY_KEY`, press **Encrypt**) if the Worker is new.
-- **`wrangler`, with a checksum (for developers).** `scripts/deploy-pinned.sh 12` downloads `elah-worker-12.js` and its SHA-256 from `https://gate.elahsecurity.com/static/kit/`, refuses to continue unless they match, and only then runs `wrangler deploy --keep-vars`. Add `--dry-run` to check without deploying. The same checksum is in this repository at the tag `worker-v12` (`elah-gate/static/kit/elah-worker-12.js.sha256`); compare the two if you want proof the gate was not altered.
+- **Download the Worker (no command line).** Download [elah-worker.js](https://gate.elahsecurity.com/static/elah-worker.js) (this release, tag `worker-v16`, `elah-worker-16.js`) and paste it over the Worker's code, then Deploy. Replacing the code leaves the variables and secrets already on the Worker. Add your proxy key as a secret (`ELAH_PROXY_KEY`, press **Encrypt**) if the Worker is new.
+- **`wrangler`, with a checksum (for developers).** `scripts/deploy-pinned.sh 16` downloads `elah-worker-16.js` and its SHA-256 from `https://gate.elahsecurity.com/static/kit/`, refuses to continue unless they match, and only then runs `wrangler deploy --keep-vars`. Add `--dry-run` to check without deploying. The source in this repository is pinned at tag `worker-v16`; compare its SHA-256 with the Gate-served checksum if you want proof the download was not altered.
 
 Why no automatic updates: a Worker that fetched ELAH's code each time it ran would let one compromised release reach every customer's site at once. You decide when a new version goes live.
 
@@ -54,15 +54,16 @@ Buttons your site has already marked with `data-elah-decision` are left as they 
 
 - **The Worker keeps nothing.** It has no storage and writes no logs.
 - **Your pages:** it reads each web page only as it passes through, to add the script line and the button marks. Other files (images, styles, downloads) are untouched.
-- **What ELAH receives, on `/elah` addresses only:** the visitor's browser name, their country and time zone as Cloudflare sees them, your site's address, a connection fingerprint and Cloudflare's bot score (only on Cloudflare plans with Bot Management), the signature headers that signed AI agents send to prove which platform they come from, and ELAH's own two cookies (`elah_gate`, `elah_obs`). Never your cookies, logins, or the visitor's IP address.
+- **What ELAH receives, on `/elah` and the agent-report route:** the visitor's browser name, their country and time zone as Cloudflare sees them, your site's address, a connection fingerprint and Cloudflare's bot score (only on Cloudflare plans with Bot Management), the signature headers that signed AI agents send to prove which platform they come from, and ELAH's own two cookies (`elah_gate`, `elah_obs`). Never your cookies, logins, or the visitor's IP address.
 - **The site script reports names, counts and timings only:** which page was opened, the names of its links and form fields, and how a decision button was clicked (mouse movement, pauses, typing rhythm). **Never what anyone typed.** Anything in a page address that looks like an email, password or card number is blanked out.
 - ELAH's screening page, if your site sends visitors there, asks AI agents to say what task they're doing. That's ELAH's own page; this Worker only passes it through.
 
 ## Good to know
 
 - Your site must not use `/elah` for anything of its own; the Worker takes over that path.
-- This is Worker version 12 (`WORKER_VERSION`); ELAH Monitor's Controls shows the version your site runs.
-- **Reporting to ELAH Monitor (version 8, optional).** Set `ELAH_MONITOR_KEY` (a secret: the site key from Monitor > Sites) and the Worker tells Monitor about agents that never run the page: every request it turns away with a 403, plus a sample of the agent requests it lets in (1 in 10; change it with `ELAH_MONITOR_SAMPLE`, `1` for all, `0` for none). `ELAH_MONITOR_URL` defaults to `https://monitor.elahsecurity.com`. Events are `edge.request`, signed with the key and sent after the response (`ctx.waitUntil`); they carry no IP, cookie, query string or full user agent, and a Monitor outage never changes what a visitor gets. Without the key nothing is sent. The sender is inlined in `src/index.js` (the Worker is one pasted file); `monitor-report.js` is the same code, kept for Monitor's tests.
+- This is Worker version 16 (`WORKER_VERSION`); ELAH Monitor's Controls shows the version your site runs.
+- **Reporting to ELAH Monitor (version 16, optional).** With `ELAH_GATE_URL`, `ELAH_SITE_ID` and `ELAH_PROXY_KEY` (already set), the Worker tells the Gate about each declared agent request (`POST /v1/agent-report`, never sampled: one per path slot per visitor, and the Gate caps each site). The Gate signs a short-lived attestation and forwards it with a bounded `visit.started` event to Monitor. A vendor is marked signed only when its Web Bot Auth signature covers the original GET/HEAD method and target, including the query. The query goes to Gate only for this verification; it is not stored or sent to Monitor. No Monitor key is needed on the Worker. If there is no proxy key, `ELAH_MONITOR_KEY` uses the older direct Monitor path; it sends `visit.started` for every declared request, while `edge.request` covers blocked requests and a sample of allowed requests (1 in 10; `ELAH_MONITOR_SAMPLE=1` for all, `0` for none). Requests group for 30 minutes and use at most eight slots per visitor. A vendor IP match is shown separately from a claimed name. Reports contain no raw IP, cookie, query string or full user agent, and run after the response (`ctx.waitUntil`). A Gate or Monitor outage never changes the visitor's response.
+- **Verified vendor at the edge (version 16).** If Cloudflare Bot Management marks a request as a verified bot **and** supplies its [documented ChatGPT Agent detection ID](https://developers.openai.com/commerce/agent-access) (`129220581`), the Worker reports the family as OpenAI even when the browser uses a normal Chrome user agent. Gate signs a site-authenticated attestation with `basis=edge_verified`; Monitor shows **edge verified**, never **signed**. Gate still reserves **signed** for a Web Bot Auth signature it verifies itself. This only works when Cloudflare supplies those Bot Management fields; a bot score, claimed user agent, or bare detection ID cannot establish a vendor. The Worker sends no raw IP or request body in this report.
 - The script is served from your own address, so a Content Security Policy that allows `'self'` already allows it.
 - The ELAH cookies are set on your own domain and need HTTPS, which Cloudflare provides.
 

@@ -70,7 +70,7 @@ export const PREFIX = "/elah";
 // 10: ELAH_ENTRANCE_RULES (graduated answers, per-route rules, a cold-start fallback); the install line says ";mode=report" while
 //     watching; the list is refreshed in the background once stale; a delayed request carries x-elah-entrance: delayed.
 // 11: action rules (GET /v1/access "actions"): allow, monitor, step up or block per method and path.
-export const WORKER_VERSION = 14;
+export const WORKER_VERSION = 16;
 export const GATE_COOKIES = ["elah_gate", "elah_obs"];
 // The only visitor headers the gate gets, besides the x-elah-* ones below (same as Naviyahu's elah_proxy).
 // Signature headers carry a signed agent's identity (Web Bot Auth); the gate verifies them.
@@ -917,6 +917,15 @@ function looksAutomated(request) {
   return !bm?.verifiedBot && automatedScore(bm);
 }
 
+/** Cloudflare's own request metadata, never visitor headers. Its documented ChatGPT Agent detection ID
+ *  names OpenAI only when Bot Management also says this request is a verified bot. This is edge proof,
+ *  distinct from a Web Bot Auth signature verified by Gate. */
+function trustedEdgeFamily(request) {
+  const bm = request.cf?.botManagement;
+  return bm?.verifiedBot === true && Array.isArray(bm.detectionIds)
+    && bm.detectionIds.some((id) => id === 129220581) ? "openai" : null;
+}
+
 /** The search engine the request's user agent names, or null. Anyone can write the name. */
 function crawlerName(request) {
   const ua = (request.headers.get("user-agent") || "").toLowerCase();
@@ -1697,7 +1706,7 @@ function verifiedFamily(userAgent, address, now = Date.now()) {
 // Never awaited on the visitor's path and every failure is swallowed.
 
 const DEFAULT_MONITOR = "https://monitor.elahsecurity.com";
-const BASES = ["signed", "page_marker", "declared", "fingerprint"];
+const BASES = ["signed", "edge_verified", "page_marker", "declared", "fingerprint"];
 const DEFAULT_SAMPLE = 10;
 const visitReported = new Map();
 const edgeReported = new Map();
@@ -1744,8 +1753,9 @@ export async function declaredVisitEvent(env, request, now = Date.now()) {
   try {
     if (!env.ELAH_MONITOR_KEY || !env.ELAH_SITE_ID) return null;
     const ua = request.headers.get("user-agent") || "";
-    if (crawlerName(request)) return null;
-    const family = declaredAgent(request);
+    if (crawlerName(request) && !trustedEdgeFamily(request)) return null;
+    const edgeFamily = trustedEdgeFamily(request);
+    const family = edgeFamily || declaredAgent(request);
     if (!family) return null;
     const url = new URL(request.url);
     const path = url.pathname.split("/").map((part) => /\d{5,}|@/.test(part) ? ":id" : part).join("/").slice(0, 200);
@@ -1759,10 +1769,11 @@ export async function declaredVisitEvent(env, request, now = Date.now()) {
     const signature = request.headers.has("signature");
     const signatureInput = request.headers.has("signature-input");
     const signed = signatureAgent && signature && signatureInput && await verifyAgent(request, url, [family]) === family;
-    const data = { agent: family, family, basis: signed ? "signed" : "declared", signed,
+    const data = { agent: family, family, basis: signed ? "signed" : edgeFamily ? "edge_verified" : "declared", signed,
       verified_ip: verifiedFamily(ua, request.headers.get("cf-connecting-ip"), now) === family,
       entry: path, signature_agent_present: signatureAgent, signature_present: signature,
       signature_input_present: signatureInput };
+    if (edgeFamily && !signed) data.edge_provider = "cloudflare";
     if (/^[A-Z]{2}$/.test(request.cf?.country || "")) data.country = request.cf.country;
     return { v: 1, event_id: eventId, type: "visit.started", site: env.ELAH_SITE_ID, visit,
       at: new Date(now).toISOString(), source: "edge", data };
@@ -1803,11 +1814,15 @@ function reporting(env) {
 }
 
 /** Tell the gate about one declared agent request (POST /v1/agent-report with the site's proxy key). The gate rebuilds
- *  the Monitor event and sends it with its own key. Never sends an address, user agent, cookie or query (a signed request passes its Signature headers, which only prove who signed, for the gate to verify, never on to Monitor):
+ *  the Monitor event and sends it with its own key. A signed request sends its target, including any query, for
+ *  verification; Gate discards the query. No address, user agent or cookie is sent:
  *  the visit is a keyed hash. Never throws. */
 export async function reportViaGate(env, request, hit, fetcher = fetch, now = Date.now()) {
+  let id;
   try {
-    if (!env?.ELAH_SITE_ID || !env.ELAH_PROXY_KEY || !env.ELAH_GATE_URL || !hit?.family || crawlerName(request)) return false;
+    const edgeFamily = trustedEdgeFamily(request);
+    if (!env?.ELAH_SITE_ID || !env.ELAH_PROXY_KEY || !env.ELAH_GATE_URL || !(edgeFamily || hit?.family)
+        || (crawlerName(request) && !edgeFamily)) return false;
     const url = new URL(request.url);
     const path = url.pathname.split("/").map((part) => /\d{5,}|@/.test(part) ? ":id" : part).join("/").slice(0, 200);
     const ip = request.headers.get("cf-connecting-ip") || "";
@@ -1819,22 +1834,23 @@ export async function reportViaGate(env, request, hit, fetcher = fetch, now = Da
     const signature = request.headers.has("signature");
     const signatureInput = request.headers.has("signature-input");
     const slot = Number.parseInt((await sha256(`${path}|${Number(signatureAgent && signature && signatureInput)}`)).slice(0, 8), 16) % 8;
-    const id = `${visit}|gate|${slot}`;
+    id = `${visit}|gate|${slot}`;
     if (visitReported.has(id)) return false;
     if (visitReported.size >= 4096) visitReported.clear();
     visitReported.set(id, now);
     const signedHeaders = signatureAgent && signature && signatureInput;
-    const fact = { visit, family: hit.family, entry: path, signed: false, basis: "declared",
-      verified_ip: verifiedFamily(ua, request.headers.get("cf-connecting-ip"), now) === hit.family,
+    const family = edgeFamily || hit.family;
+    const fact = { visit, family, entry: path, method: request.method, signed: false, basis: "declared",
+      verified_ip: verifiedFamily(ua, request.headers.get("cf-connecting-ip"), now) === family,
       signature_agent_present: signatureAgent, signature_present: signature, signature_input_present: signatureInput,
       mode: "invisible" };
+    if (edgeFamily) fact.edge = { provider: "cloudflare", verified_bot: true, detection_id: 129220581 };
     if (/^[A-Z]{2}$/.test(request.cf?.country || "")) fact.country = request.cf.country;
-    // The request's own Web Bot Auth headers (they only prove who signed) with the host, path and method they were made
-    // for: the gate checks the signature itself, so "signed" doesn't rest on this install's word.
+    // The request's own Web Bot Auth headers, original target and method are checked by Gate.
     if (signedHeaders) {
       const cut = (name) => String(request.headers.get(name)).slice(0, 1000);
       fact.sig = { signature: cut("signature"), signature_input: cut("signature-input"), signature_agent: cut("signature-agent"),
-                   authority: url.host, path: url.pathname, method: request.method };
+                   authority: url.host, target: url.pathname + url.search, method: request.method };
     }
     const gate = String(env.ELAH_GATE_URL).replace(/\/+$/, "");
     const response = await fetcher(`${gate}/v1/agent-report?site=${encodeURIComponent(env.ELAH_SITE_ID)}`, {
@@ -1842,14 +1858,18 @@ export async function reportViaGate(env, request, hit, fetcher = fetch, now = Da
       headers: { "content-type": "application/json", "x-elah-site": env.ELAH_SITE_ID,
                  "x-elah-proxy-key": String(env.ELAH_PROXY_KEY).trim() },
     });
+    if (!response.ok) visitReported.delete(id);
     return response.ok;
   } catch {
+    if (id) visitReported.delete(id);
     return false;
   }
 }
 
 /** What an agent let in says about itself (family and basis), or null for anyone not calling itself an agent. */
 function allowedHit(request) {
+  const edgeFamily = trustedEdgeFamily(request);
+  if (edgeFamily) return { family: edgeFamily, basis: "edge_verified" };
   const family = declaredAgent(request);
   if (!family) return null;
   return { family, basis: looksAutomated(request) && !request.headers.get("user-agent") ? "fingerprint" : "declared" };
@@ -1865,11 +1885,12 @@ function sampleOne(env) {
 /** Hand one hit to ctx.waitUntil. Does nothing without a key, a hit or a ctx; a failure here never reaches the visitor. */
 function report(ctx, env, request, hit, entrance, chosen = true) {
   try {
+    const edgeFamily = trustedEdgeFamily(request);
+    if (edgeFamily) hit = { family: edgeFamily, basis: "edge_verified" };
     if (!hit || !reporting(env) || typeof ctx?.waitUntil !== "function") return;
-    if (env.ELAH_MONITOR_KEY) ctx.waitUntil(reportAgentHit(env, request, { ...hit, entrance }, fetch, chosen).catch(() => false));
-    // Through the gate every declared request is reported (one per path slot per visit, and the gate caps each site), so a
-    // short fetch is not lost to sampling.
-    else ctx.waitUntil(reportViaGate(env, request, hit).catch(() => false));
+    // Through Gate every declared request receives a signed attestation; a direct Monitor key remains a fallback.
+    if (env.ELAH_PROXY_KEY && env.ELAH_GATE_URL) ctx.waitUntil(reportViaGate(env, request, hit).catch(() => false));
+    else if (env.ELAH_MONITOR_KEY) ctx.waitUntil(reportAgentHit(env, request, { ...hit, entrance }, fetch, chosen).catch(() => false));
   } catch { /* never the visitor's problem */ }
 }
 
