@@ -22,6 +22,9 @@
 //
 // Settings (Worker variables):
 //   ELAH_GATE_URL         the gate, e.g. https://gate.elahsecurity.com
+//   ELAH_TOKEN            the install token ("elahtk1.…", a secret): carries the site id and proxy key, so the two variables below
+//                         are not needed (when set they still win). With a token the Worker also reads the signed config
+//                         from the gate (ELAH_POINTS / ELAH_ENFORCE set here still win) and fails open if it can't.
 //   ELAH_SITE_ID          the site id ELAH gave you
 //   ELAH_PROXY_KEY        the proxy key ELAH gave you for this site (a secret: add it as an encrypted variable)
 //   ELAH_DECISIONS        optional JSON map of decision name -> CSS selector,
@@ -70,7 +73,9 @@ export const PREFIX = "/elah";
 // 10: ELAH_ENTRANCE_RULES (graduated answers, per-route rules, a cold-start fallback); the install line says ";mode=report" while
 //     watching; the list is refreshed in the background once stale; a delayed request carries x-elah-entrance: delayed.
 // 11: action rules (GET /v1/access "actions"): allow, monitor, step up or block per method and path.
-export const WORKER_VERSION = 16;
+// 18: thin shell: ELAH_TOKEN (elahtk1.) replaces the site id and proxy key, and the dashboard's signed config (points, enforce,
+//     GET {gate}/v1/config/{site}, Ed25519 verified against a pinned key) is cached and fails open.
+export const WORKER_VERSION = 21;
 export const GATE_COOKIES = ["elah_gate", "elah_obs"];
 // The only visitor headers the gate gets, besides the x-elah-* ones below (same as Naviyahu's elah_proxy).
 // Signature headers carry a signed agent's identity (Web Bot Auth); the gate verifies them.
@@ -109,6 +114,144 @@ const DEFAULT_POLICY = {
             change_account: "account", accept_terms: "account" },
 };
 
+// ---- Install token and signed config (thin shell) ------------------------------------------------
+
+export const DEFAULT_GATE = "https://gate.elahsecurity.com";
+// The release-signing public key (base64url, raw 32 bytes), pinned at build time. Empty until the first key is issued: with
+// no pinned key a config is never trusted. ELAH_RELEASE_KEY can set it (tests, or a self-hosted gate).
+export const PINNED_RELEASE_KEY = "r4mX4NSZJ8716MayZWP-PrHhP1HqRjDH0IqcivUwc3U";
+const CONFIG_FRESH_MS = 300_000;     // a config is reused this long without asking again
+const CONFIG_RETRY_MS = 30_000;      // after a failed fetch, wait this long before asking again
+const CONFIG_TIMEOUT_MS = 1500;
+const CONFIG_KEPT_MS = 7 * 86_400_000;
+const configMemory = new Map();      // site|gate -> { config, at, retryAt }
+
+export function clearConfigCache() { configMemory.clear(); }
+
+const unb64url = (text) => {
+  const b64 = String(text).replace(/-/g, "+").replace(/_/g, "/");
+  return Uint8Array.from(atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4)), (c) => c.charCodeAt(0));
+};
+
+/** "elahtk1." + base64url({s, k}) as { site, key }, or null when malformed. */
+export function parseToken(token) {
+  try {
+    const text = String(token ?? "").trim();
+    if (!text.startsWith("elahtk1.")) return null;
+    const data = JSON.parse(new TextDecoder().decode(unb64url(text.slice(8))));
+    if (typeof data?.s !== "string" || typeof data?.k !== "string" || !data.s || !data.k) return null;
+    return { site: data.s, key: data.k };
+  } catch {
+    return null;
+  }
+}
+
+/** True when `sig` (base64url Ed25519) signs exactly `body` under the base64url public key. Never throws. */
+export async function verifyConfig(body, sig, publicKey) {
+  try {
+    if (!publicKey || !sig) return false;
+    const key = await crypto.subtle.importKey("raw", unb64url(publicKey), { name: "Ed25519" }, false, ["verify"]);
+    return await crypto.subtle.verify({ name: "Ed25519" }, key, unb64url(sig), new TextEncoder().encode(body));
+  } catch {
+    return false;
+  }
+}
+
+async function parseVerified(body, sig, publicKey) {
+  if (!(await verifyConfig(body, sig, publicKey))) return null;
+  try {
+    const config = JSON.parse(body);
+    return config && typeof config === "object" && !Array.isArray(config) ? config : null;
+  } catch {
+    return null;
+  }
+}
+
+const configRequest = (site) => new Request(`https://elah-config.invalid/${encodeURIComponent(site)}`);
+
+async function fetchConfig(env, gate, site, publicKey) {
+  try {
+    const response = await fetch(`${gate.origin}${gate.path}/v1/config/${encodeURIComponent(site)}?kit=worker`, {
+      headers: { "x-elah-proxy-key": String(env.ELAH_PROXY_KEY).trim(), "x-elah-site": site, "x-elah-worker": String(WORKER_VERSION) },
+      redirect: "manual", signal: AbortSignal.timeout(CONFIG_TIMEOUT_MS),
+    });
+    if (!response.ok) return null;
+    const body = await response.text();
+    const sig = response.headers.get("x-elah-sig") || "";
+    const config = await parseVerified(body, sig, publicKey);
+    if (!config) return null;
+    try { await globalThis.caches?.default?.put(configRequest(site), Response.json({ body, sig })); } catch { /* cache is optional */ }
+    return config;
+  } catch {
+    return null;
+  }
+}
+
+async function cachedConfig(site, publicKey) {
+  try {
+    const hit = await globalThis.caches?.default?.match(configRequest(site));
+    if (!hit) return null;
+    const { body, sig } = await hit.json();
+    return await parseVerified(body, sig, publicKey);
+  } catch {
+    return null;
+  }
+}
+
+/** The last good signed config for this site, refreshed in the background when stale; null when there is none. */
+export async function signedConfig(env, ctx) {
+  const site = env.ELAH_SITE_ID, gate = gateBase(env);
+  const publicKey = env.ELAH_RELEASE_KEY || PINNED_RELEASE_KEY;
+  if (!site || !env.ELAH_PROXY_KEY || !gate || !publicKey) return null;
+  const id = `${gate.origin}${gate.path}|${site}`;
+  let entry = configMemory.get(id);
+  const now = Date.now();
+  if (entry?.config && now - entry.at < CONFIG_FRESH_MS) return entry.config;
+  if (entry && now < entry.retryAt) return entry.config ?? null;
+  const refresh = async () => {
+    const config = await fetchConfig(env, gate, site, publicKey);
+    const stamp = Date.now();
+    const old = configMemory.get(id);
+    if (config) configMemory.set(id, { config, at: stamp, retryAt: 0 });
+    else configMemory.set(id, { config: old?.config && stamp - old.at < CONFIG_KEPT_MS ? old.config : null, at: old?.at ?? 0, retryAt: stamp + CONFIG_RETRY_MS });
+  };
+  if (!entry) {
+    const cached = await cachedConfig(site, publicKey);
+    if (cached) { entry = { config: cached, at: 0, retryAt: 0 }; configMemory.set(id, entry); }
+  }
+  if (entry?.config) {   // stale but usable: answer now, refresh behind the request
+    entry.retryAt = now + CONFIG_RETRY_MS;
+    const work = refresh().catch(() => {});
+    ctx?.waitUntil ? ctx.waitUntil(work) : await work;
+    return entry.config;
+  }
+  await refresh();
+  return configMemory.get(id)?.config ?? null;
+}
+
+/** The Worker's variables with the install token and the signed config applied; the same object when neither is in use. */
+export async function effectiveEnv(env, ctx) {
+  if (!env?.ELAH_TOKEN) return env;
+  try {
+    const token = parseToken(env.ELAH_TOKEN);
+    const out = { ...env };
+    if (token) {
+      if (!out.ELAH_SITE_ID) out.ELAH_SITE_ID = token.site;
+      if (!out.ELAH_PROXY_KEY) out.ELAH_PROXY_KEY = token.key;
+    }
+    if (!out.ELAH_GATE_URL) out.ELAH_GATE_URL = DEFAULT_GATE;
+    const config = await signedConfig(out, ctx);
+    if (config) {
+      const set = (value) => value !== undefined && value !== null && value !== "";
+      if (!set(env.ELAH_POINTS) && config.points && typeof config.points === "object") out.ELAH_POINTS = config.points;
+      if (!set(env.ELAH_ENFORCE) && typeof config.enforce === "boolean") out.ELAH_ENFORCE = config.enforce ? "1" : "0";
+    }
+    return out;
+  } catch {
+    return env;   // fail open: the plain variables
+  }
+}
+
 export default {
   /**
    * Every request to the site: /elah/* goes to the gate, everything else to the site.
@@ -119,6 +262,7 @@ export default {
   async fetch(request, env, ctx) {
     // If anything here throws, Cloudflare sends the request to the site as if the Worker weren't there.
     ctx?.passThroughOnException?.();
+    env = await effectiveEnv(env, ctx);
     const url = new URL(request.url);
     // The order matters: /elah/return is under /elah but is the Worker's own; decision points are checked
     // before the request reaches the site.
@@ -159,7 +303,7 @@ export default {
     // rule watches ("monitor") is always reported.
     const watched = action?.outcome === "monitor";
     if (!reported && reporting(env)) {
-      report(ctx, env, request, (wouldBlock && blockedHit.get(blocked)) || (action?.hit ?? allowedHit(request)), "allowed",
+      report(ctx, env, request, (wouldBlock && blockedHit.get(blocked)) || (action?.hit ?? allowedHit(request, env)), "allowed",
              watched || sampleOne(env));
     }
     const at = enforcing(env) ? matchPoints(request, url, env) : [];
@@ -796,17 +940,17 @@ export const FAMILIES = {
   anthropic: { tokens: ["claude-agent", "claude-user", "claude-searchbot", "claudebot", "claude-web", "anthropic-ai"], hosts: ["claude.ai", "anthropic.com"] },
   perplexity: { tokens: ["perplexity-user", "perplexitybot"], hosts: ["perplexity.ai"] },
   xai: { tokens: ["grok", "xai-"], hosts: ["x.ai", "grok.com", "cursorusercontent.com"] },
-  google: { tokens: ["google-agent", "google-gemininotebook", "google-notebooklm"], hosts: ["agent.bot.goog"] },
-  meta: { tokens: ["meta-externalagent", "meta-externalfetcher", "meta-webindexer", "hatchfeed", "manus-user"], hosts: ["muse.ai", "meta.com", "manus.im"] },
+  google: { tokens: ["google-agent", "google-gemininotebook", "google-notebooklm", "google-cloudvertexbot"], hosts: ["agent.bot.goog"] },
+  meta: { tokens: ["meta-externalagent", "meta-externalfetcher", "meta-webindexer", "hatchfeed", "manus-user", "meta-", "manus"], hosts: ["muse.ai", "meta.com", "manus.im"] },
   instinct: { tokens: [], hosts: [] },
   amazon: { tokens: ["amazonbot", "amzn-user", "novaact"], hosts: [] },
   bytedance: { tokens: ["bytespider"], hosts: [] },
   exa: { tokens: ["exabot", "exauser", "exasearchbot"], hosts: ["exa.ai"] },
   mistral: { tokens: ["mistralai-"], hosts: [] },
-  moonshot: { tokens: ["kimi-user", "kimi-searchbot", "kimibot"], hosts: [] },
+  moonshot: { tokens: ["kimi-user", "kimi-searchbot", "kimibot", "kimi-"], hosts: [] },
   deepseek: { tokens: ["deepseekbot", "deepseek-harness"], hosts: [] },
-  cloud: { tokens: ["cloudflarebrowserrenderingcrawler", "kernelsearchbot"], hosts: ["browserbase.com", "hyperbrowser.ai", "kernel.sh", "anchorbrowser.io", "apify.com", "web-bot-auth.cloudflare-browser-rendering-085.workers.dev"] },
-  other: { tokens: ["duckassistbot", "youbot", "cohere-ai", "chatglm-spider", "minimaxagent", "ccbot", "diffbot"], hosts: ["assistbot.duckduckgo.com", "you.com"] },
+  cloud: { tokens: ["cloudflarebrowserrenderingcrawler", "kernelsearchbot", "browserbase", "hyperbrowser", "anchorbrowser", "browserless", "lightpanda", "apify"], hosts: ["browserbase.com", "hyperbrowser.ai", "kernel.sh", "anchorbrowser.io", "apify.com", "web-bot-auth.cloudflare-browser-rendering-085.workers.dev"] },
+  other: { tokens: ["duckassistbot", "youbot", "cohere-ai", "chatglm-spider", "minimaxagent", "ccbot", "diffbot", "genspark", "fellou", "skyvern", "browser-use", "browseruse", "playwright", "puppeteer", "selenium", "phantomjs"], hosts: ["assistbot.duckduckgo.com", "you.com"] },
 };
 // Search engines, by the name in their user agent, and the domains their addresses' reverse DNS names are under (from
 // each engine's own documentation; DuckDuckBot has none). google.com isn't here: Google's translate and fetch proxies
@@ -832,7 +976,7 @@ const accessCache = new Map();
 // What the gate may add to a family without a new Worker (elah-gate/elah_gate/family_updates.py: keep the rules in
 // step). Names only, only to a family that is built in, only ever to turn a visitor away: never a name a person's
 // browser carries, never a host anyone can publish a key directory on, and never more than a few.
-const MAX_TOKENS_PER_FAMILY = 10;
+const MAX_TOKENS_PER_FAMILY = 30;
 const MAX_HOSTS_PER_FAMILY = 5;
 const GENERIC_TOKENS = new Set(["mozilla", "chrome", "chromium", "safari", "applewebkit", "webkit", "gecko", "firefox", "edg",
   "edge", "opr", "opera", "version", "mobile", "windows", "linux", "android", "iphone", "ipad", "macintosh", "intel", "like",
@@ -1663,7 +1807,7 @@ export async function verifyAgent(request, url, families) {
 }
 
 // Generated from elah-gate/elah_gate/vendor_ips.json; do not fetch vendor ranges on a request.
-const VENDOR_IPS = {"fetched":{"adsbot":1796165690,"ccbot":1796165692,"chatgpt-user":1796165690,"claude-agent":1796165691,"claude-bots":1796165690,"google-agent":1796165691,"gptbot":1796165689,"mistralai-index":1796165691,"mistralai-user":1796165691,"perplexity-user":1796165691,"perplexitybot":1796165691,"searchbot":1796165689},"lists":{"adsbot":["130.131.229.128/25","20.168.90.128/25"],"ccbot":["2600:1f28:365:8000::/56","3.41.188.32/29","18.97.9.168/29","18.97.14.80/29","18.97.14.88/30"],"chatgpt-user":["104.208.184.192/28","104.210.139.192/28","104.210.139.224/28","104.210.140.16/28","104.44.128.240/28","128.85.198.32/28","13.65.138.112/28","13.67.72.16/28","13.71.2.208/28","13.76.116.80/28","13.76.32.208/28","13.78.76.112/28","13.83.167.128/28","13.83.237.176/28","132.196.82.48/28","134.138.52.128/28","134.138.52.16/28","134.138.52.64/28","134.138.52.96/28","134.138.57.176/28","134.138.57.64/28","134.138.57.80/28","134.138.58.32/28","134.149.233.80/28","134.33.102.192/28","135.116.136.160/28","135.116.84.112/28","135.119.98.112/28","135.13.64.240/28","135.220.73.208/28","135.220.73.240/28","135.222.99.32/28","135.233.181.16/28","135.237.131.208/28","135.237.133.48/28","137.135.191.176/28","138.91.46.96/28","145.132.136.96/28","158.158.103.32/28","158.158.5.32/28","158.158.7.32/28","168.63.252.240/28","172.132.67.96/28","172.134.248.0/28","172.134.248.16/28","172.162.248.64/28","172.170.1.80/28","172.170.225.0/28","172.170.241.80/28","172.172.206.48/28","172.175.152.224/28","172.178.140.144/28","172.178.141.112/28","172.178.141.128/28","172.183.143.224/28","172.183.222.128/28","172.192.112.208/28","172.197.160.192/28","172.197.163.32/28","172.197.202.176/28","172.197.203.16/28","172.198.161.128/28","172.198.52.224/28","172.198.52.240/28","172.198.58.176/28","172.198.78.192/28","172.198.79.112/28","172.199.137.80/28","172.202.52.96/28","172.204.18.48/28","172.204.28.224/28","172.204.29.176/28","172.204.29.192/28","172.204.96.80/28","172.205.189.192/28","172.206.38.240/28","172.207.1.32/28","172.212.172.160/28","172.212.231.112/28","172.212.231.96/28","172.215.215.32/28","191.232.238.96/28","191.233.197.0/28","191.233.199.160/28","191.234.167.144/28","191.235.99.160/28","191.237.249.64/28","20.102.212.144/28","20.113.211.112/28","20.113.225.112/28","20.118.254.192/28","20.118.254.208/28","20.118.254.224/28","20.118.254.240/28","20.125.112.224/28","20.125.144.144/28","20.15.237.208/28","20.161.75.208/28","20.165.109.32/28","20.168.7.192/28","20.169.118.16/28","20.169.73.32/28","20.169.73.64/28","20.169.78.128/28","20.169.78.160/28","20.169.78.192/28","20.169.78.48/28","20.169.78.64/28","20.169.86.224/28","20.169.86.240/28","20.17.108.192/28","20.170.184.16/28","20.170.184.32/28","20.170.184.48/28","20.170.184.64/28","20.170.184.80/28","20.172.29.32/28","20.189.206.112/28","20.192.5.176/28","20.194.1.0/28","20.195.206.224/28","20.195.206.240/28","20.196.213.160/28","20.196.92.176/28","20.197.251.144/28","20.199.211.160/28","20.199.242.0/28","20.199.243.192/28","20.200.212.240/28","20.203.190.208/28","20.204.112.64/28","20.206.101.192/28","20.206.103.80/28","20.208.196.80/28","20.210.211.192/28","20.212.62.208/28","20.215.187.208/28","20.215.219.128/28","20.215.219.160/28","20.215.219.208/28","20.218.30.240/28","20.218.31.128/28","20.218.47.192/28","20.218.47.208/28","20.218.47.224/28","20.218.47.240/28","20.219.161.192/28","20.219.184.96/28","20.219.29.208/28","20.219.30.112/28","20.219.71.192/28","20.221.78.80/28","20.222.28.96/28","20.222.36.192/28","20.222.59.224/28","20.226.108.176/28","20.227.140.32/28","20.228.106.176/28","20.235.167.48/28","20.235.87.224/28","20.24.18.144/28","20.24.189.176/28","20.249.63.208/28","20.250.136.64/28","20.250.6.128/28","20.254.201.208/28","20.41.226.160/28","20.45.178.144/28","20.52.118.0/28","20.55.229.144/28","20.56.38.160/28","20.57.199.192/28","20.59.229.32/28","20.63.180.96/28","20.63.221.64/28","20.65.156.80/28","20.65.170.144/28","20.68.151.224/28","20.70.48.32/28","20.78.100.240/28","20.78.130.48/28","20.78.132.48/28","20.78.197.96/28","20.80.77.144/28","20.83.243.176/28","20.83.39.160/28","20.89.220.64/28","20.98.18.80/28","23.101.217.176/28","23.102.140.144/28","23.102.141.32/28","23.98.142.176/28","23.98.186.176/28","23.98.186.192/28","23.98.186.64/28","23.98.186.96/28","4.151.119.48/28","4.151.71.176/28","4.184.61.192/28","4.189.118.208/28","4.189.119.48/28","4.193.45.192/28","4.197.115.112/28","4.197.22.112/28","4.197.64.0/28","4.197.64.16/28","4.197.64.48/28","4.197.64.64/28","4.201.102.32/28","4.201.102.48/28","4.201.102.96/28","4.201.232.64/28","4.201.52.48/28","4.201.58.144/28","4.201.67.144/28","4.201.67.32/28","4.205.128.176/28","4.205.27.128/28","4.218.24.64/28","4.226.200.16/28","4.226.226.32/28","4.228.101.112/28","4.232.94.208/28","40.116.73.208/28","40.119.36.240/28","40.124.155.160/28","40.124.161.0/28","40.124.164.32/28","40.124.218.208/28","40.124.218.224/28","40.124.227.208/28","40.124.234.176/28","40.124.249.160/28","40.124.249.176/28","40.67.164.144/28","40.74.200.208/28","40.74.202.80/28","40.81.234.144/28","40.81.67.96/28","40.84.221.208/28","40.84.221.224/28","48.210.238.0/28","48.215.128.176/28","48.215.128.192/28","48.221.184.80/28","48.221.184.96/28","48.221.40.176/28","51.107.73.176/28","51.116.2.80/28","51.116.221.96/28","51.142.84.16/28","51.57.0.96/28","51.57.158.112/28","51.57.158.128/28","51.57.158.144/28","51.57.158.96/28","51.57.163.16/28","51.57.163.32/28","51.59.24.64/28","51.59.24.80/28","51.59.48.80/28","51.8.155.112/28","51.8.155.48/28","52.141.1.0/28","52.141.1.208/28","52.141.20.16/28","52.147.52.144/28","52.148.129.32/28","52.148.4.16/28","52.156.77.144/28","52.159.227.32/28","52.159.249.96/28","52.161.49.96/28","52.165.212.48/28","52.172.129.160/28","52.173.219.112/28","52.173.219.96/28","52.173.221.16/28","52.173.221.176/28","52.173.221.208/28","52.173.234.16/28","52.173.234.80/28","52.173.235.0/28","52.176.139.64/28","52.183.217.240/28","52.190.137.144/28","52.190.137.16/28","52.190.139.48/28","52.190.142.64/28","52.190.190.16/28","52.190.251.112/28","52.225.75.208/28","52.231.30.48/28","52.231.34.176/28","52.231.39.144/28","52.231.50.64/28","52.236.94.144/28","52.241.146.208/28","52.242.132.224/28","52.242.132.240/28","52.248.46.224/28","52.253.140.64/28","52.255.109.144/28","52.255.109.80/28","52.255.109.96/28","52.255.111.0/28","52.255.111.80/28","57.153.213.64/28","57.154.174.112/28","57.154.175.0/28","57.154.187.32/28","68.154.28.96/28","68.220.57.64/28","68.221.180.96/28","68.221.77.176/28","70.153.189.192/28","70.153.32.16/28","70.153.32.32/28","70.153.87.224/28","70.156.152.96/28","74.152.51.224/28","74.152.65.144/28","74.152.67.176/28","74.159.127.128/28","74.159.51.96/28","74.159.8.16/28","74.161.200.96/28","74.224.217.64/28","74.226.253.160/28","74.248.37.160/28","74.7.104.240/28","74.7.108.96/28","74.7.35.112/28","74.7.35.48/28","74.7.36.128/28","74.7.36.144/28","74.7.36.224/28","74.7.36.64/28","74.7.36.80/28","74.7.36.96/28","85.211.128.16/28","85.211.128.32/28","9.129.0.0/16","9.160.107.112/28","9.160.107.48/28","9.160.128.16/28","9.160.128.64/28","9.160.163.128/28","9.160.34.144/28","9.160.36.16/28","9.160.96.16/28","9.163.101.48/28","9.205.128.32/28","9.205.128.48/28","9.205.25.128/28","9.205.30.128/28","9.205.30.144/28","9.205.30.176/28","9.205.8.48/28","9.205.8.64/28","9.205.93.224/28","9.205.93.240/28","9.205.94.0/28","9.205.94.144/28","9.223.181.208/28","9.234.96.192/28","9.234.97.96/28"],"claude-agent":["136.71.21.147/32","34.31.25.14/32","34.67.187.248/32","34.71.122.171/32","34.70.177.231/32","34.66.255.143/32","34.68.65.207/32","34.171.207.92/32","34.60.73.195/32","153.61.208.16/32"],"claude-bots":["216.73.216.0/22","34.162.230.222/32","34.162.244.71/32","34.162.191.81/32","34.162.86.102/32","136.79.143.251/32","136.83.20.215/32","34.162.111.78/32","34.162.90.102/32","34.162.27.34/32","34.152.124.140/32","34.153.21.190/32","34.186.252.4/32","34.162.153.71/32"],"google-agent":["2001:4860:c::/124","2001:4860:c::10/124","2001:4860:c::20/124","2001:4860:c::30/124","2001:4860:c::40/124","2001:4860:c::50/124","2001:4860:c::60/124","2001:4860:c::70/124","136.121.16.0/24","136.121.24.0/21","136.121.40.0/21","136.122.0.0/16","74.125.232.0/28","74.125.232.112/28","74.125.232.16/28","74.125.232.32/28","74.125.232.48/28","74.125.232.64/28","74.125.232.80/28","74.125.232.96/28"],"gptbot":["132.196.86.0/24","172.182.202.0/25","172.182.207.0/25","20.125.66.80/28","20.171.206.0/24","20.171.207.0/24","4.227.36.0/25","52.230.152.0/24","74.7.175.128/25","74.7.227.0/25","74.7.227.128/25","74.7.228.0/25","74.7.230.0/25","74.7.241.0/25","74.7.241.128/25","74.7.242.0/25","74.7.243.128/25","74.7.244.0/25"],"mistralai-index":["135.225.57.92/32","20.240.192.194/32"],"mistralai-user":["20.240.160.161/32","20.240.160.1/32","20.240.194.83/32","51.12.243.114/32"],"perplexity-user":["18.97.43.80/32","18.97.43.81/32","18.97.43.82/32","18.97.43.83/32","18.97.43.84/32","18.97.43.85/32","18.97.43.86/32","18.97.43.87/32","34.193.163.52/32","44.208.221.197/32"],"perplexitybot":["107.20.236.150/32","18.210.92.235/32","18.97.1.228/32","18.97.9.100/32","18.97.9.101/32","18.97.9.102/32","18.97.9.103/32","18.97.9.96/32","18.97.9.97/32","18.97.9.98/32","18.97.9.99/32","3.222.232.239/32","3.224.62.45/32","3.41.218.160/32","3.41.218.161/32","3.41.218.162/32","3.41.218.163/32","3.41.218.164/32","3.41.218.165/32","3.41.218.166/32","3.41.218.167/32"],"searchbot":["104.210.140.128/28","13.66.216.176/28","135.234.64.0/24","172.182.193.224/28","172.182.193.80/28","172.182.194.144/28","172.182.194.32/28","172.182.195.48/28","172.182.209.208/28","172.182.211.192/28","172.182.213.192/28","172.182.224.0/28","172.203.190.112/28","172.203.190.128/28","172.203.190.80/28","20.14.99.96/28","20.168.18.32/28","20.169.6.224/28","20.169.7.48/28","20.169.77.0/25","20.171.123.64/28","20.171.53.224/28","20.25.151.224/28","20.42.10.176/28","23.102.145.48/28","4.227.36.0/25","40.67.175.0/25","40.90.214.16/28","51.8.102.0/24","74.7.175.128/25","74.7.228.0/25","74.7.228.128/25","74.7.229.0/25","74.7.229.128/25","74.7.230.0/25","74.7.241.128/25","74.7.242.128/25","74.7.243.0/25","74.7.244.0/25"]},"sources":{"adsbot":"https://openai.com/adsbot.json","ccbot":"https://index.commoncrawl.org/ccbot.json","chatgpt-user":"https://openai.com/chatgpt-user.json","claude-agent":"https://claude.com/.well-known/sail","claude-bots":"https://claude.com/crawling/bots.json","google-agent":"https://developers.google.com/static/crawling/ipranges/user-triggered-agents.json","gptbot":"https://openai.com/gptbot.json","mistralai-index":"https://mistral.ai/mistralai-index-ips.json","mistralai-user":"https://mistral.ai/mistralai-user-ips.json","perplexity-user":"https://www.perplexity.ai/perplexity-user.json","perplexitybot":"https://www.perplexity.ai/perplexitybot.json","searchbot":"https://openai.com/searchbot.json"}};
+const VENDOR_IPS = {"fetched":{"adsbot":1797502323,"ccbot":1797502326,"chatgpt-user":1797502323,"claude-agent":1797502324,"claude-bots":1797502324,"google-agent":1797502325,"gptbot":1797502322,"mistralai-index":1797502325,"mistralai-user":1797502325,"perplexity-user":1797502325,"perplexitybot":1797502324,"searchbot":1797502322},"lists":{"adsbot":["130.131.229.128/25","20.168.90.128/25"],"ccbot":["2600:1f28:365:8000::/56","3.41.188.32/29","18.97.9.168/29","18.97.14.80/29","18.97.14.88/30"],"chatgpt-user":["104.208.184.192/28","104.210.139.192/28","104.210.139.224/28","104.210.140.16/28","104.44.128.240/28","128.85.198.32/28","13.65.138.112/28","13.67.72.16/28","13.71.2.208/28","13.76.116.80/28","13.76.32.208/28","13.78.76.112/28","13.83.167.128/28","13.83.237.176/28","132.196.82.48/28","134.138.52.128/28","134.138.52.16/28","134.138.52.64/28","134.138.52.96/28","134.138.57.176/28","134.138.57.64/28","134.138.57.80/28","134.138.58.32/28","134.149.233.80/28","134.33.102.192/28","135.116.136.160/28","135.116.84.112/28","135.119.98.112/28","135.13.64.240/28","135.220.73.208/28","135.220.73.240/28","135.233.181.16/28","135.237.131.208/28","135.237.133.48/28","137.135.191.176/28","138.91.46.96/28","145.132.136.96/28","158.158.103.32/28","158.158.5.32/28","158.158.7.32/28","168.63.252.240/28","172.132.67.96/28","172.134.248.0/28","172.134.248.16/28","172.162.248.64/28","172.170.1.80/28","172.170.225.0/28","172.170.241.80/28","172.172.206.48/28","172.175.152.224/28","172.178.140.144/28","172.178.141.112/28","172.178.141.128/28","172.183.143.224/28","172.183.222.128/28","172.192.112.208/28","172.197.160.192/28","172.197.163.32/28","172.197.202.176/28","172.197.203.16/28","172.198.161.128/28","172.198.52.224/28","172.198.52.240/28","172.198.58.176/28","172.198.78.192/28","172.198.79.112/28","172.199.137.80/28","172.202.52.96/28","172.204.18.48/28","172.204.28.224/28","172.204.29.176/28","172.204.29.192/28","172.204.96.80/28","172.205.189.192/28","172.206.38.240/28","172.207.1.32/28","172.212.172.160/28","172.212.231.112/28","172.212.231.96/28","172.215.215.32/28","191.232.238.96/28","191.233.197.0/28","191.233.199.160/28","191.234.167.144/28","191.235.99.160/28","191.237.249.64/28","20.102.212.144/28","20.113.211.112/28","20.113.225.112/28","20.118.254.192/28","20.118.254.208/28","20.118.254.224/28","20.118.254.240/28","20.125.112.224/28","20.125.144.144/28","20.15.237.208/28","20.161.75.208/28","20.165.109.32/28","20.168.7.192/28","20.169.118.16/28","20.169.73.32/28","20.169.73.64/28","20.169.78.128/28","20.169.78.160/28","20.169.78.192/28","20.169.78.48/28","20.169.78.64/28","20.169.86.224/28","20.169.86.240/28","20.17.108.192/28","20.170.184.16/28","20.170.184.32/28","20.170.184.48/28","20.170.184.64/28","20.170.184.80/28","20.172.29.32/28","20.189.206.112/28","20.192.5.176/28","20.194.1.0/28","20.195.206.224/28","20.196.213.160/28","20.196.92.176/28","20.197.251.144/28","20.199.211.160/28","20.199.242.0/28","20.199.243.192/28","20.200.212.240/28","20.203.190.208/28","20.204.112.64/28","20.206.101.192/28","20.206.103.80/28","20.208.196.80/28","20.210.211.192/28","20.212.62.208/28","20.215.187.208/28","20.215.219.128/28","20.215.219.160/28","20.215.219.208/28","20.218.30.240/28","20.218.31.128/28","20.218.47.192/28","20.218.47.208/28","20.218.47.224/28","20.218.47.240/28","20.219.161.192/28","20.219.184.96/28","20.219.29.208/28","20.219.30.112/28","20.219.71.192/28","20.221.78.80/28","20.222.28.96/28","20.222.36.192/28","20.222.59.224/28","20.226.108.176/28","20.227.140.32/28","20.228.106.176/28","20.235.167.48/28","20.235.87.224/28","20.24.18.144/28","20.24.189.176/28","20.249.63.208/28","20.250.136.64/28","20.250.6.128/28","20.254.201.208/28","20.41.226.160/28","20.45.178.144/28","20.52.118.0/28","20.55.229.144/28","20.56.38.160/28","20.57.199.192/28","20.59.229.32/28","20.63.180.96/28","20.63.221.64/28","20.65.156.80/28","20.65.170.144/28","20.68.151.224/28","20.70.48.32/28","20.78.100.240/28","20.78.130.48/28","20.78.132.48/28","20.78.197.96/28","20.80.77.144/28","20.83.243.176/28","20.83.39.160/28","20.89.220.64/28","20.98.18.80/28","23.101.217.176/28","23.102.140.144/28","23.102.141.32/28","23.98.142.176/28","23.98.186.176/28","23.98.186.192/28","23.98.186.64/28","23.98.186.96/28","4.151.119.48/28","4.151.71.176/28","4.184.61.192/28","4.189.118.208/28","4.189.119.48/28","4.193.45.192/28","4.197.115.112/28","4.197.22.112/28","4.197.64.0/28","4.197.64.16/28","4.197.64.48/28","4.197.64.64/28","4.201.102.32/28","4.201.102.48/28","4.201.102.96/28","4.201.232.64/28","4.201.52.48/28","4.201.58.144/28","4.201.67.32/28","4.205.128.176/28","4.205.27.128/28","4.218.24.64/28","4.226.200.16/28","4.226.226.32/28","4.228.101.112/28","4.232.94.208/28","40.116.73.208/28","40.119.36.240/28","40.124.155.160/28","40.124.161.0/28","40.124.164.32/28","40.124.218.208/28","40.124.218.224/28","40.124.227.208/28","40.124.234.176/28","40.124.249.160/28","40.124.249.176/28","40.67.164.144/28","40.74.200.208/28","40.74.202.80/28","40.81.234.144/28","40.81.67.96/28","40.84.221.208/28","40.84.221.224/28","48.210.238.0/28","48.215.128.176/28","48.215.128.192/28","48.221.184.80/28","48.221.184.96/28","48.221.40.176/28","51.107.73.176/28","51.116.2.80/28","51.116.221.96/28","51.142.84.16/28","51.57.0.96/28","51.57.158.112/28","51.57.158.128/28","51.57.158.144/28","51.57.158.96/28","51.57.163.16/28","51.57.163.32/28","51.59.24.64/28","51.59.24.80/28","51.59.48.80/28","51.8.155.112/28","51.8.155.48/28","52.141.1.0/28","52.141.1.208/28","52.141.20.16/28","52.147.52.144/28","52.148.129.32/28","52.148.4.16/28","52.156.77.144/28","52.159.227.32/28","52.159.249.96/28","52.161.49.96/28","52.165.212.48/28","52.172.129.160/28","52.173.219.112/28","52.173.219.96/28","52.173.221.16/28","52.173.221.176/28","52.173.221.208/28","52.173.234.16/28","52.173.234.80/28","52.173.235.0/28","52.176.139.64/28","52.183.217.240/28","52.190.137.144/28","52.190.137.16/28","52.190.139.48/28","52.190.142.64/28","52.190.190.16/28","52.190.251.112/28","52.225.75.208/28","52.231.30.48/28","52.231.34.176/28","52.231.39.144/28","52.231.50.64/28","52.236.94.144/28","52.241.146.208/28","52.242.132.224/28","52.242.132.240/28","52.248.46.224/28","52.253.140.64/28","52.255.109.144/28","52.255.109.80/28","52.255.109.96/28","52.255.111.0/28","52.255.111.80/28","57.153.213.64/28","57.154.174.112/28","57.154.175.0/28","57.154.187.32/28","68.154.28.96/28","68.220.57.64/28","68.221.180.96/28","68.221.77.176/28","70.153.189.192/28","70.153.32.16/28","70.153.32.32/28","70.153.87.224/28","70.156.152.96/28","74.152.51.224/28","74.152.65.144/28","74.152.67.176/28","74.159.127.128/28","74.159.51.96/28","74.159.8.16/28","74.161.200.96/28","74.224.217.64/28","74.226.253.160/28","74.248.37.160/28","74.7.104.240/28","74.7.108.96/28","74.7.35.112/28","74.7.35.48/28","74.7.36.128/28","74.7.36.144/28","74.7.36.224/28","74.7.36.64/28","74.7.36.80/28","74.7.36.96/28","85.211.128.16/28","85.211.128.32/28","9.129.0.0/16","9.160.107.112/28","9.160.107.48/28","9.160.128.16/28","9.160.128.64/28","9.160.163.128/28","9.160.34.144/28","9.160.36.16/28","9.160.96.16/28","9.163.101.48/28","9.205.128.32/28","9.205.128.48/28","9.205.25.128/28","9.205.30.128/28","9.205.30.144/28","9.205.30.176/28","9.205.8.48/28","9.205.8.64/28","9.205.93.224/28","9.205.93.240/28","9.205.94.0/28","9.205.94.144/28","9.223.181.208/28","9.234.96.192/28","9.234.97.96/28"],"claude-agent":["136.71.21.147/32","34.31.25.14/32","34.67.187.248/32","34.71.122.171/32","34.70.177.231/32","34.66.255.143/32","34.68.65.207/32","34.171.207.92/32","34.60.73.195/32","153.61.208.16/32"],"claude-bots":["216.73.216.0/22","34.162.230.222/32","34.162.244.71/32","34.162.191.81/32","34.162.86.102/32","136.79.143.251/32","136.83.20.215/32","34.162.111.78/32","34.162.90.102/32","34.162.27.34/32","34.152.124.140/32","34.153.21.190/32","34.186.252.4/32","34.162.153.71/32","153.61.208.192/27"],"google-agent":["2001:4860:c::/124","2001:4860:c::10/124","2001:4860:c::20/124","2001:4860:c::30/124","2001:4860:c::40/124","2001:4860:c::50/124","2001:4860:c::60/124","2001:4860:c::70/124","136.121.16.0/24","136.121.24.0/21","136.121.40.0/21","136.122.0.0/16","74.125.232.0/28","74.125.232.112/28","74.125.232.16/28","74.125.232.32/28","74.125.232.48/28","74.125.232.64/28","74.125.232.80/28","74.125.232.96/28"],"gptbot":["132.196.86.0/24","172.182.202.0/25","172.182.207.0/25","20.125.66.80/28","20.171.206.0/24","20.171.207.0/24","4.227.36.0/25","52.230.152.0/24","74.7.175.128/25","74.7.227.0/25","74.7.227.128/25","74.7.228.0/25","74.7.230.0/25","74.7.241.0/25","74.7.241.128/25","74.7.242.0/25","74.7.243.128/25","74.7.244.0/25"],"mistralai-index":["135.225.57.92/32","20.240.192.194/32"],"mistralai-user":["20.240.160.161/32","20.240.160.1/32","20.240.194.83/32","51.12.243.114/32"],"perplexity-user":["18.97.43.80/32","18.97.43.81/32","18.97.43.82/32","18.97.43.83/32","18.97.43.84/32","18.97.43.85/32","18.97.43.86/32","18.97.43.87/32","34.193.163.52/32","44.208.221.197/32"],"perplexitybot":["107.20.236.150/32","18.210.92.235/32","18.97.1.228/32","18.97.9.100/32","18.97.9.101/32","18.97.9.102/32","18.97.9.103/32","18.97.9.96/32","18.97.9.97/32","18.97.9.98/32","18.97.9.99/32","3.222.232.239/32","3.224.62.45/32","3.41.218.160/32","3.41.218.161/32","3.41.218.162/32","3.41.218.163/32","3.41.218.164/32","3.41.218.165/32","3.41.218.166/32","3.41.218.167/32"],"searchbot":["104.210.140.128/28","13.66.216.176/28","135.234.64.0/24","172.182.193.224/28","172.182.193.80/28","172.182.194.144/28","172.182.194.32/28","172.182.195.48/28","172.182.209.208/28","172.182.211.192/28","172.182.213.192/28","172.182.224.0/28","172.203.190.112/28","172.203.190.128/28","172.203.190.80/28","20.14.99.96/28","20.168.18.32/28","20.169.6.224/28","20.169.7.48/28","20.169.77.0/25","20.171.123.64/28","20.171.53.224/28","20.25.151.224/28","20.42.10.176/28","23.102.145.48/28","4.227.36.0/25","40.67.175.0/25","40.90.214.16/28","51.8.102.0/24","74.7.175.128/25","74.7.228.0/25","74.7.228.128/25","74.7.229.0/25","74.7.229.128/25","74.7.230.0/25","74.7.241.128/25","74.7.242.128/25","74.7.243.0/25","74.7.244.0/25"]},"sources":{"adsbot":"https://openai.com/adsbot.json","ccbot":"https://index.commoncrawl.org/ccbot.json","chatgpt-user":"https://openai.com/chatgpt-user.json","claude-agent":"https://claude.com/.well-known/sail","claude-bots":"https://claude.com/crawling/bots.json","google-agent":"https://developers.google.com/static/crawling/ipranges/user-triggered-agents.json","gptbot":"https://openai.com/gptbot.json","mistralai-index":"https://mistral.ai/mistralai-index-ips.json","mistralai-user":"https://mistral.ai/mistralai-user-ips.json","perplexity-user":"https://www.perplexity.ai/perplexity-user.json","perplexitybot":"https://www.perplexity.ai/perplexitybot.json","searchbot":"https://openai.com/searchbot.json"}};
 const VENDOR_SOURCES = {"gptbot":["openai","gptbot"],"oai-searchbot":["openai","searchbot"],"chatgpt-user":["openai","chatgpt-user"],"oai-adsbot":["openai","adsbot"],"claudebot":["anthropic","claude-bots"],"claude-user":["anthropic","claude-bots"],"claude-searchbot":["anthropic","claude-bots"],"claude-agent":["anthropic","claude-agent"],"perplexitybot":["perplexity","perplexitybot"],"perplexity-user":["perplexity","perplexity-user"],"google-agent":["google","google-agent"],"mistralai-user":["mistral","mistralai-user"],"mistralai-index":["mistral","mistralai-index"],"ccbot":["other","ccbot"]};
 
 function ipNumber(value) {
@@ -1699,6 +1843,69 @@ function verifiedFamily(userAgent, address, now = Date.now()) {
     }
   }
   return null;
+}
+
+/** The family whose vendor list holds this address, whatever the user agent says, or null. Reporting only: it never
+ *  reaches an entrance rule (a shared or reused address must not loosen or tighten one). */
+function ipFamily(address, now = Date.now()) {
+  const ip = ipNumber(String(address || ""));
+  if (!ip) return null;
+  for (const [family, list] of Object.values(VENDOR_SOURCES)) {
+    if ((now / 1000) - Number(VENDOR_IPS.fetched[list] || 0) > 30 * 86400) continue;
+    for (const cidr of VENDOR_IPS.lists[list] || []) {
+      const [raw, prefixText] = cidr.split("/");
+      const network = ipNumber(raw);
+      if (!network || network[1] !== ip[1]) continue;
+      const prefix = Number(prefixText ?? network[1]);
+      if (prefix < 0 || prefix > ip[1]) continue;
+      const shift = BigInt(ip[1] - prefix);
+      if ((ip[0] >> shift) === (network[0] >> shift)) return family;
+    }
+  }
+  return null;
+}
+
+// ---- Reporting only: requests that name no agent but look like one (never the entrance rules) ---------
+// The same lists as elah_gate/client.py and agent_rules.py (integrations/reporting_cases.json holds every kit to the
+// same answers). An owner who blocks "Other agents" must not start turning away their own uptime checks, webhooks or
+// partner calls, so none of this is read by entrance(): it only decides what reaches Monitor.
+const HTTP_CLIENTS = ["curl/", "wget/", "libcurl", "python-requests", "python-urllib", "python-httpx", "python/", "aiohttp",
+  "httpx", "node-fetch", "undici", "axios/", "got (", "go-http-client", "okhttp", "java/", "apache-httpclient", "libwww-perl",
+  "guzzlehttp", "scrapy", "postmanruntime", "insomnia", "httpie", "reqwest", "ruby", "faraday", "rest-client", "deno/", "bun/",
+  "headlesschrome", "phantomjs", "playwright", "puppeteer", "selenium", "webdriver"];
+// Vendor product names an app's own browser also carries: reported as that vendor, never an entrance name.
+const APP_NAMES = [["chatgpt", "openai"], ["openai", "openai"], ["claude", "anthropic"], ["anthropic", "anthropic"],
+  ["gemini", "google"], ["perplexity", "perplexity"], ["copilot", "other"], ["deepseek", "deepseek"], ["mistral", "mistral"],
+  ["kimi", "moonshot"], ["moonshot", "moonshot"]];
+const STATIC_ASSET = /\.(?:css|js|mjs|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|mp4|webm|mp3)$/i;
+const WELL_KNOWN = /^\/(?:robots\.txt|llms(?:-full)?\.txt|ai\.txt|\.well-known\/(?:ai-plugin\.json|mcp[^/]*|agent[^/]*|openapi[^/]*|ai\/.*))$/i;
+const AGENT_REFERRERS = [["chatgpt.com", "openai"], ["chat.openai.com", "openai"], ["perplexity.ai", "perplexity"],
+  ["gemini.google.com", "google"], ["copilot.microsoft.com", "other"], ["claude.ai", "anthropic"], ["grok.com", "xai"]];
+
+/** The family of the AI assistant a Referer names (its host only; path and query are never read), or null. */
+export function referrerFamily(referer) {
+  let host;
+  try { host = new URL(String(referer || "")).hostname.toLowerCase(); } catch { return null; }
+  return AGENT_REFERRERS.find(([h]) => host === h || host.endsWith("." + h))?.[1] ?? null;
+}
+
+/** { family, via } for a request that names no agent but looks like one, or null. Search engines never get here. */
+export function reportingVia(request, now = Date.now()) {
+  try {
+    if (crawlerName(request)) return null;
+    const ua = (request.headers.get("user-agent") || "").toLowerCase();
+    const path = new URL(request.url).pathname;
+    const has = (name) => Boolean(request.headers.get(name));
+    if (has("signature-agent") && has("signature") && has("signature-input")) return { family: "other", via: "unknown_signer" };
+    if (WELL_KNOWN.test(path)) return { family: "other", via: "well_known" };
+    if (STATIC_ASSET.test(path)) return null;
+    if (!ua.trim() || HTTP_CLIENTS.some((t) => ua.includes(t))
+        || (ua.startsWith("mozilla/") && !has("sec-fetch-mode") && !has("accept-language"))) return { family: "other", via: "library" };
+    const vendor = ipFamily(request.headers.get("cf-connecting-ip"), now);
+    if (vendor) return { family: vendor, via: "vendor_ip" };
+    const app = APP_NAMES.find(([token]) => ua.includes(token));
+    return app ? { family: app[1], via: "app_name" } : null;
+  } catch { return null; }
 }
 
 // ---- Reporting to ELAH Monitor (edge.request) -------------------------------------------------------
@@ -1833,21 +2040,24 @@ export async function reportViaGate(env, request, hit, fetcher = fetch, now = Da
     const signatureAgent = request.headers.has("signature-agent");
     const signature = request.headers.has("signature");
     const signatureInput = request.headers.has("signature-input");
-    const slot = Number.parseInt((await sha256(`${path}|${Number(signatureAgent && signature && signatureInput)}`)).slice(0, 8), 16) % 8;
-    id = `${visit}|gate|${slot}`;
+    const slot = Number.parseInt((await sha256(`${path}|${Number(signatureAgent && signature && signatureInput)}|${hit.via || ""}`)).slice(0, 8), 16) % 8;
+    id = `${visit}|gate|${slot}|${hit.via || ""}`;
     if (visitReported.has(id)) return false;
     if (visitReported.size >= 4096) visitReported.clear();
     visitReported.set(id, now);
     const signedHeaders = signatureAgent && signature && signatureInput;
     const family = edgeFamily || hit.family;
     const fact = { visit, family, entry: path, method: request.method, signed: false, basis: "declared",
-      verified_ip: verifiedFamily(ua, request.headers.get("cf-connecting-ip"), now) === family,
+      verified_ip: hit.via === "vendor_ip" || verifiedFamily(ua, request.headers.get("cf-connecting-ip"), now) === family,
       signature_agent_present: signatureAgent, signature_present: signature, signature_input_present: signatureInput,
       mode: "invisible" };
+    if (hit.via) fact.via = hit.via;
+    const ref = referrerFamily(request.headers.get("referer"));
+    if (ref) fact.ref = ref;
     if (edgeFamily) fact.edge = { provider: "cloudflare", verified_bot: true, detection_id: 129220581 };
     if (/^[A-Z]{2}$/.test(request.cf?.country || "")) fact.country = request.cf.country;
     // The request's own Web Bot Auth headers, original target and method are checked by Gate.
-    if (signedHeaders) {
+    if (signedHeaders && !hit.via) {
       const cut = (name) => String(request.headers.get(name)).slice(0, 1000);
       fact.sig = { signature: cut("signature"), signature_input: cut("signature-input"), signature_agent: cut("signature-agent"),
                    authority: url.host, target: url.pathname + url.search, method: request.method };
@@ -1866,11 +2076,49 @@ export async function reportViaGate(env, request, hit, fetcher = fetch, now = Da
   }
 }
 
+/** A site-authenticated observation with no vendor claim, limited to page and search requests. */
+export async function reportUnknownViaGate(env, request, fetcher = fetch, now = Date.now()) {
+  let id;
+  try {
+    if (!env?.ELAH_SITE_ID || !env.ELAH_PROXY_KEY || !env.ELAH_GATE_URL || crawlerName(request)) return false;
+    const url = new URL(request.url);
+    const search = /(?:^|\/)search(?:\/|$)/i.test(url.pathname);
+    if (request.method === "POST" ? !search : !["GET", "HEAD"].includes(request.method)) return false;
+    if (request.headers.get("sec-fetch-dest") !== "document"
+        && !(request.headers.get("accept") || "").toLowerCase().includes("text/html")
+        && !search) return false;
+    const path = url.pathname.split("/").map((part) => /\d{5,}|@/.test(part) ? ":id" : part).join("/").slice(0, 200);
+    const ip = request.headers.get("cf-connecting-ip") || "";
+    const ua = request.headers.get("user-agent") || "";
+    const key = await crypto.subtle.importKey("raw", enc.encode(env.ELAH_PROXY_KEY), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const visit = "e" + hex(await crypto.subtle.sign("HMAC", key,
+      enc.encode(`${env.ELAH_SITE_ID}|${ip}|${ua}|${Math.floor(now / 1_800_000)}`))).slice(0, 31);
+    const slot = /(?:^|\/)search(?:\/|$)/i.test(path) ? "search" : "page";
+    const obs = (request.headers.get("cookie") || "").match(/(?:^|;\s*)elah_visit=([^;]+)/)?.[1];
+    id = `${visit}|unknown|${slot}|${obs ? "joined" : "first"}`;
+    if (visitReported.has(id)) return false;
+    if (visitReported.size >= 4096) visitReported.clear();
+    visitReported.set(id, now);
+    const fact = { visit, entry: path, method: request.method };
+    const ref = referrerFamily(request.headers.get("referer"));
+    if (ref) fact.ref = ref;   // an AI assistant's page sent this visitor: a flag for Monitor, never a verdict
+    if (obs && obs.length <= 3500) fact.visit_token = obs;
+    if (/^[A-Z]{2}$/.test(request.cf?.country || "")) fact.country = request.cf.country;
+    const response = await fetcher(`${String(env.ELAH_GATE_URL).replace(/\/+$/, "")}/v1/request-report?site=${encodeURIComponent(env.ELAH_SITE_ID)}`, {
+      method: "POST", body: JSON.stringify(fact), signal: AbortSignal.timeout(3000),
+      headers: { "content-type": "application/json", "x-elah-site": env.ELAH_SITE_ID,
+                 "x-elah-proxy-key": String(env.ELAH_PROXY_KEY).trim() },
+    });
+    if (!response.ok) visitReported.delete(id);
+    return response.ok;
+  } catch { if (id) visitReported.delete(id); return false; }
+}
+
 /** What an agent let in says about itself (family and basis), or null for anyone not calling itself an agent. */
-function allowedHit(request) {
+function allowedHit(request, env) {
   const edgeFamily = trustedEdgeFamily(request);
   if (edgeFamily) return { family: edgeFamily, basis: "edge_verified" };
-  const family = declaredAgent(request);
+  const family = declaredAgent(request, learnedFamilies(env));   // names the gate added since this Worker was released
   if (!family) return null;
   return { family, basis: looksAutomated(request) && !request.headers.get("user-agent") ? "fingerprint" : "declared" };
 }
@@ -1887,7 +2135,17 @@ function report(ctx, env, request, hit, entrance, chosen = true) {
   try {
     const edgeFamily = trustedEdgeFamily(request);
     if (edgeFamily) hit = { family: edgeFamily, basis: "edge_verified" };
-    if (!hit || !reporting(env) || typeof ctx?.waitUntil !== "function") return;
+    if (!reporting(env) || typeof ctx?.waitUntil !== "function") return;
+    if (!hit) {
+      if (env.ELAH_PROXY_KEY && env.ELAH_GATE_URL) {
+        // No name, but it may still look like an agent (a library, an unlisted signer, a vendor's address, a
+        // well-known file): reported as that, else as an unknown page or search request.
+        const via = reportingVia(request);
+        ctx.waitUntil((via ? reportViaGate(env, request, { family: via.family, via: via.via, basis: "declared" })
+          : reportUnknownViaGate(env, request)).catch(() => false));
+      }
+      return;
+    }
     // Through Gate every declared request receives a signed attestation; a direct Monitor key remains a fallback.
     if (env.ELAH_PROXY_KEY && env.ELAH_GATE_URL) ctx.waitUntil(reportViaGate(env, request, hit).catch(() => false));
     else if (env.ELAH_MONITOR_KEY) ctx.waitUntil(reportAgentHit(env, request, { ...hit, entrance }, fetch, chosen).catch(() => false));
@@ -2010,8 +2268,8 @@ export async function screenedReturn(request, url, env) {
 }
 
 /** The agent family a request names itself as, or null (a search engine's name counts for nothing, either way). */
-function declaredAgent(request) {
-  const claimed = declaredFamily(request);
+function declaredAgent(request, extra = null) {
+  const claimed = declaredFamily(request, extra);
   return claimed === "crawler" ? null : claimed;
 }
 
