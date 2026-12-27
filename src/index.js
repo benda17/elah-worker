@@ -79,7 +79,7 @@ export const PREFIX = "/elah";
 // 18: thin shell: ELAH_TOKEN (elahtk1.) replaces the site id and proxy key, and the dashboard's signed config (points, enforce,
 //     GET {gate}/v1/config/{site}, Ed25519 verified against a pinned key) is cached and fails open.
 // 25: a request this Worker turned away, reported through the gate, says so (entrance=blocked).
-export const WORKER_VERSION = 30;
+export const WORKER_VERSION = 31;
 export const GATE_COOKIES = ["elah_gate", "elah_obs"];
 // The only visitor headers the gate gets, besides the x-elah-* ones below (same as Naviyahu's elah_proxy).
 // Signature headers carry a signed agent's identity (Web Bot Auth); the gate verifies them.
@@ -2193,6 +2193,10 @@ export async function reportViaGate(env, request, hit, fetcher = fetch, now = Da
     id = `${visit}|gate|${slot}|${hit.via || ""}${refused ? "|blocked" : ""}`;
     const pilot = env.ELAH_IDENTITY_PILOT === "1" ? requestFact(request, now) : null;
     if (pilot) id = pilot.request_id + "|report";
+    // The page script's signals join this report to the visitor's page visit (ELAH-149): one row, not two. A report
+    // made before the visitor had them mustn't swallow the one that has them.
+    const signals = cookieValue(request, SIGNALS_COOKIE) || request.headers.get("x-elah-signals") || "";
+    if (signals) id += "|s";
     if (visitReported.has(id)) return false;
     if (visitReported.size >= 4096) visitReported.clear();
     visitReported.set(id, now);
@@ -2203,6 +2207,7 @@ export async function reportViaGate(env, request, hit, fetcher = fetch, now = Da
       signature_agent_present: signatureAgent, signature_present: signature, signature_input_present: signatureInput,
       mode: "invisible" };
     if (hit.via) fact.via = hit.via;
+    if (signals) fact.signals = signals;
     if (refused) Object.assign(fact, { entrance: "blocked", reference: await referenceOf(visit) });
     const ref = referrerFamily(request.headers.get("referer"));
     if (ref) fact.ref = ref;
@@ -2224,7 +2229,7 @@ export async function reportViaGate(env, request, hit, fetcher = fetch, now = Da
     if (!response.ok) visitReported.delete(id);
     return response.ok;
   } catch {
-    if (id?.endsWith("|report")) totals.dropped++;
+    if (id?.includes("|report")) totals.dropped++;
     if (id) visitReported.delete(id);
     return false;
   }
