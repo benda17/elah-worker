@@ -51,6 +51,9 @@
 //                         again shortly" there instead of going on. Default: none, every point fails open (checkout
 //                         never breaks). For steps where an outage is better than an open door (delete account, API keys).
 //   ELAH_WORKER_SECRET    a long random string; signs the cookie that says a visitor passed the screening
+//   ELAH_WATCH_ONLY       optional, "1" to only record the known gaps (ELAH-142). Unset: someone who passed the screening's
+//                         click-only check ("Confirm another way") may take a step held only for want of a pointer or of
+//                         page evidence; it is not then asked to approve it
 //   ELAH_CONFIRM_URL      optional, where to send a visitor whose user must confirm (default: a built-in page)
 //   ELAH_AGENT_FORKS      optional JSON map of fork -> CSS selector, applied to agent-like visitors only:
 //                         {"consent": "input[name=newsletter]"} pre-ticks that box (a pre-ticked consent fork)
@@ -75,7 +78,8 @@ export const PREFIX = "/elah";
 // 11: action rules (GET /v1/access "actions"): allow, monitor, step up or block per method and path.
 // 18: thin shell: ELAH_TOKEN (elahtk1.) replaces the site id and proxy key, and the dashboard's signed config (points, enforce,
 //     GET {gate}/v1/config/{site}, Ed25519 verified against a pinned key) is cached and fails open.
-export const WORKER_VERSION = 21;
+// 25: a request this Worker turned away, reported through the gate, says so (entrance=blocked).
+export const WORKER_VERSION = 30;
 export const GATE_COOKIES = ["elah_gate", "elah_obs"];
 // The only visitor headers the gate gets, besides the x-elah-* ones below (same as Naviyahu's elah_proxy).
 // Signature headers carry a signed agent's identity (Web Bot Auth); the gate verifies them.
@@ -274,6 +278,7 @@ export default {
     if (url.pathname === PREFIX || url.pathname.startsWith(PREFIX + "/")) {
       return toGate(request, url, env);
     }
+    for (const lead of requestLeads(request)) reportLead(ctx, env, request, lead);
     let blocked = await entrance(request, env, ctx);
     // Delay: the owner chose to slow this family down rather than turn it away. In report-only nothing waits.
     const slow = blocked ? delayed.get(blocked) : undefined;
@@ -290,14 +295,16 @@ export default {
       blocked = null;
     }
     if (blocked && !wouldBlock) {
-      report(ctx, env, request, blockedHit.get(blocked), "blocked");
-      return blocked;
+      const hit = blockedHit.get(blocked);
+      report(ctx, env, request, hit, "blocked");
+      return hit ? withReference(request, env, blocked) : blocked;
     }
     // Action rules: what an agent let in may do at this method and path.
     const action = await actionFilter(request, url, env);
     if (action?.response && !reportOnly(env)) {
-      if (!reported) report(ctx, env, request, action.hit, "blocked");
-      return action.response;
+      if (reported) return action.response;
+      report(ctx, env, request, action.hit, "blocked");
+      return withReference(request, env, action.response);
     }
     // An agent let in is reported on a sample (ELAH_MONITOR_SAMPLE), by what the request itself says; one an action
     // rule watches ("monitor") is always reported.
@@ -308,7 +315,7 @@ export default {
     }
     const at = enforcing(env) ? matchPoints(request, url, env) : [];
     if (at.length) {
-      const held = await enforce(request, url, env, at);
+      const held = await enforce(request, url, env, at, ctx);
       if (held) return held;
     }
     let response = await toSite(request, env);
@@ -331,6 +338,7 @@ export async function toGate(request, url, env) {
   const rest = url.pathname.slice(PREFIX.length).replace(/^\/+/, "");
   const target = `${gate.origin}${gate.path}/${rest}${url.search}`;
   const hasBody = !["GET", "HEAD"].includes(request.method);
+  if (rest === "static/elah.js" && !hasBody) return siteScript(request, `${gate.origin}${gate.path}/${rest}`, target, env);
 
   let upstream;
   try {
@@ -359,6 +367,36 @@ export async function toGate(request, url, env) {
     status: upstream.status,
     headers,
   });
+}
+
+// The site script. The tag is deferred, so the page's DOMContentLoaded waits for this answer: the gate is asked, but
+// when it is slow or down the last good copy answers instead. Each isolate keeps its own.
+const SCRIPT_WAIT_MS = 2000;      // how long the gate gets when there is a copy to fall back on
+const SCRIPT_COLD_MS = 3000;      // and when there is none: long enough for a gate that is only starting up
+const SCRIPT_RETRY_MS = 30_000;   // after it failed, how long the copy answers at once
+const scripts = new Map();        // gate address -> { copy, failed }
+
+export function clearScriptCache() { scripts.clear(); }
+
+async function siteScript(request, key, target, env) {
+  const state = scripts.get(key) || { copy: null, failed: 0 };
+  scripts.set(key, state);
+  const answer = ({ status, headers, body }) => new Response(request.method === "HEAD" || nullBodyStatus(status) ? null : body, { status, headers });
+  if (state.copy && Date.now() - state.failed < SCRIPT_RETRY_MS) return answer(state.copy);
+  try {
+    const got = await fetch(target, {
+      method: "GET", headers: gateHeaders(request, env), redirect: "manual",
+      signal: AbortSignal.timeout(Math.min(timeoutMs(env), state.copy ? SCRIPT_WAIT_MS : SCRIPT_COLD_MS)),
+    });
+    if (got.status >= 500) throw new Error(`the gate answered ${got.status}`);
+    const headers = RETURNED_HEADERS.filter((name) => got.headers.get(name)).map((name) => [name, got.headers.get(name)]);
+    const fresh = { status: got.status, headers, body: await got.arrayBuffer() };
+    if (got.status === 200) [state.copy, state.failed] = [fresh, 0];
+    return answer(fresh);
+  } catch {
+    state.failed = Date.now();
+    return state.copy ? answer(state.copy) : unavailable();
+  }
 }
 
 /**
@@ -627,6 +665,10 @@ function escapeAttr(value) {
 const jwksCache = new Map();
 
 /** True when the Worker should act at decision points (ELAH_ENFORCE=1, with a secret and a site id). */
+function watchOnly(env) {
+  return String(env?.ELAH_WATCH_ONLY ?? "").trim() === "1";
+}
+
 function enforcing(env) {
   return env?.ELAH_ENFORCE === "1" && !!env.ELAH_WORKER_SECRET && !!env.ELAH_SITE_ID;
 }
@@ -908,7 +950,8 @@ export function clearGateCache() {
 }
 
 /**
- * How the visitor passed the screening, from its elah_screened cookie: "person", "agent", or null when it has none, or
+ * How the visitor passed the screening, from its elah_screened cookie: "person", "assisted" (the click-only check),
+ * "agent", or null when it has none, or
  * one that is forged, for another site or older than `within` seconds (the browser's own Max-Age binds nobody).
  */
 async function screenedAs(request, env, within = SCREENED_SECONDS) {
@@ -940,7 +983,7 @@ export const FAMILIES = {
   anthropic: { tokens: ["claude-agent", "claude-user", "claude-searchbot", "claudebot", "claude-web", "anthropic-ai"], hosts: ["claude.ai", "anthropic.com"] },
   perplexity: { tokens: ["perplexity-user", "perplexitybot"], hosts: ["perplexity.ai"] },
   xai: { tokens: ["grok", "xai-"], hosts: ["x.ai", "grok.com", "cursorusercontent.com"] },
-  google: { tokens: ["google-agent", "google-gemininotebook", "google-notebooklm", "google-cloudvertexbot"], hosts: ["agent.bot.goog"] },
+  google: { tokens: ["google-agent", "google-gemininotebook", "google-notebooklm", "google-cloudvertexbot", "google-gemini-cli"], hosts: ["agent.bot.goog"] },
   meta: { tokens: ["meta-externalagent", "meta-externalfetcher", "meta-webindexer", "hatchfeed", "manus-user", "meta-", "manus"], hosts: ["muse.ai", "meta.com", "manus.im"] },
   instinct: { tokens: [], hosts: [] },
   amazon: { tokens: ["amazonbot", "amzn-user", "novaact"], hosts: [] },
@@ -1109,12 +1152,12 @@ async function dnsRecords(name, type) {
 /**
  * Is this request really from the search engine its user agent names? "yes" when Cloudflare verified it or its
  * address's reverse DNS name is the engine's and leads back to the address; "no" when DNS says otherwise; "unknown"
- * when DNS couldn't be asked.
+ * when DNS couldn't be asked. `trustFlag` false: DNS alone decides.
  */
-export async function provenCrawler(request) {
+export async function provenCrawler(request, trustFlag = true) {
   const engine = crawlerName(request);
   if (!engine) return "no";
-  if (request.cf?.botManagement?.verifiedBot) return "yes";
+  if (trustFlag && request.cf?.botManagement?.verifiedBot) return "yes";
   // Set by Cloudflare itself: a visitor can't choose it.
   const ip = request.headers.get("cf-connecting-ip") || "";
   const reverse = reverseName(ip);
@@ -1510,19 +1553,9 @@ export function actionOutcome(groups, families, fields = null) {
 
 const MAX_BODY_BYTES = 65536;
 
-/**
- * The fields a request submits, name -> set of values, for rules with "when": the query string of a GET or HEAD, else a
- * form or JSON body (top level) of at most 64 KB. null when they can't be read. The site still gets the whole body.
- */
-export async function submittedFields(request, url) {
-  const fields = new Map();
-  const add = (name, value) => fields.set(name, (fields.get(name) ?? new Set()).add(String(value)));
-  if (request.method === "GET" || request.method === "HEAD") {
-    for (const [name, value] of url.searchParams) add(name, value);
-    return fields;
-  }
-  if (!request.body) return fields;
-  const type = request.headers.get("content-type") || "";
+/** A copy of a request's body, at most 64 KB; null when it's longer or can't be read. The site still gets the whole body. */
+async function bodyCopy(request) {
+  if (!request.body) return new Uint8Array();
   try {
     const reader = request.clone().body.getReader();
     const chunks = [];
@@ -1537,7 +1570,34 @@ export async function submittedFields(request, url) {
       }
       chunks.push(value);
     }
-    const body = new Response(new Blob(chunks), { headers: { "content-type": type } });
+    return new Uint8Array(await new Blob(chunks).arrayBuffer());
+  } catch {
+    return null;
+  }
+}
+
+/** A standard Request as it arrived: its method, its address (with `origin`, the visitor's) and its body. */
+async function asReceived(request, origin) {
+  const sent = request.url.split("#")[0];
+  return { method: request.method, url: origin + sent.slice(new URL(sent).origin.length), body: await bodyCopy(request) };
+}
+
+/**
+ * The fields a request submits, name -> set of values, for rules with "when": the query string of a GET or HEAD, else a
+ * form or JSON body (top level) of at most 64 KB. null when they can't be read. The site still gets the whole body.
+ */
+export async function submittedFields(request, url) {
+  const fields = new Map();
+  const add = (name, value) => fields.set(name, (fields.get(name) ?? new Set()).add(String(value)));
+  if (request.method === "GET" || request.method === "HEAD") {
+    for (const [name, value] of url.searchParams) add(name, value);
+    return fields;
+  }
+  const data = await bodyCopy(request);
+  if (!data || !data.length) return data && fields;
+  const type = request.headers.get("content-type") || "";
+  try {
+    const body = new Response(data, { headers: { "content-type": type } });
     const kind = type.split(";")[0].trim().toLowerCase();
     if (kind === "application/x-www-form-urlencoded" || kind === "multipart/form-data") {
       for (const [name, value] of await body.formData()) add(name, value);
@@ -1590,26 +1650,28 @@ export async function actionFilter(request, url, env) {
   const fields = groups.some((g) => g.some((r) => r.when)) ? await submittedFields(request, url) : null;
   let outcome = actionOutcome(groups, who.families, fields);
   let { hit } = who;
+  let proof = null;
+  let asked = null;
   if (outcome === "step_up_agent_auth") {
-    const signed = await verifyAgent(request, url, who.families);
-    if (signed) {
-      // A verified signature says for certain who this is: its own family's rule applies, nobody else's.
-      hit = { family: signed, basis: "signed" };
-      outcome = actionOutcome(groups, [signed], fields) ?? "allow";
-      if (outcome === "step_up_agent_auth") outcome = "verified";
-    }
+    asked = await asReceived(request, new URL(request.url).origin);
+    proof = await actionProof(request, asked, who.families, { observe: env.ELAH_IDENTITY_PILOT === "1", gate: env.ELAH_GATE_URL, siteId: env.ELAH_SITE_ID, proxyKey: env.ELAH_PROXY_KEY });
+    const judged = provenOutcome(proof, groups, fields);
+    outcome = judged.outcome;
+    hit = judged.hit || hit;
   }
   if (outcome === null) return null;
   if (outcome === "allow" || outcome === "monitor" || outcome === "verified") return { outcome, hit };
   // A search engine is never turned away, once it proves to be one (as at the entrance).
-  const crawler = await provenCrawler(request);
+  // Cloudflare's general "verified bot" says it is some known bot, not which: for a protected step only DNS counts.
+  const crawler = await provenCrawler(request, outcome !== "step_up_agent_auth");
   if (crawler === "yes") return null;
   if (crawler === "unknown") {
     return { outcome: "crawler", hit, response: new Response(UNAVAILABLE, { status: 503, headers: {
       "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "retry-after": "120", "x-elah": "crawler-unproven" } }) };
   }
   const response = outcome === "block" ? actionBlocked()
-    : outcome === "step_up_human" ? await humanStepUp(request, url, env, hit) : agentAuthStepUp(request);
+    : outcome === "step_up_human" ? await humanStepUp(request, url, env, hit)
+      : agentAuthStepUp(request, proof, asked.body === null || asked.body.length > 0);
   return { outcome, hit, response };
 }
 
@@ -1637,10 +1699,13 @@ function stepUp(request, kind, title, message, headers = {}, extra = {}, link = 
     "x-elah": "agent-step-up", "x-elah-step-up": kind, ...headers } });
 }
 
-function agentAuthStepUp(request) {
+function agentAuthStepUp(request, proof, hasBody) {
+  // What to sign: the gate's own words carry a single-use nonce; without them only the form can be told.
+  const offered = /^[\x20-\x7e]{1,1000}$/.test(proof.accept_signature ?? "") ? proof.accept_signature
+    : `sig1=("@method" "@target-uri" "@authority" "signature-agent"${hasBody ? ' "content-digest"' : ""});created;expires;tag="web-bot-auth"`;
   return stepUp(request, "agent_auth", "This step needs a signed agent",
-    "This website only accepts this step from an AI agent that signs its requests (Web Bot Auth) with its own platform's key.",
-    { "accept-signature": 'sig1=("@authority" "signature-agent");tag="web-bot-auth"' });
+    "This website only accepts this step from an AI agent that signs this exact request (Web Bot Auth) with its own platform's key and the challenge in Accept-Signature.",
+    { "accept-signature": offered, "x-elah-proof": proof.decision }, { proof: proof.decision });
 }
 
 // ---- The human handoff
@@ -1686,124 +1751,179 @@ const WBA_SKEW_SECONDS = 60;
 const WBA_CACHE_MS = 3_600_000;
 const WBA_RETRY_MS = 60_000;
 const WBA_TIMEOUT_MS = 3000;
-// Signing hosts that are a vendor's own subdomain (agent_rules.py: Manus signs as api.manus.im).
-const SIGNING_ALIASES = { "api.manus.im": "meta" };
-const directories = new Map();   // host -> { at, keys: Map(thumbprint -> JWK) | null }. Only vendors' hosts get here.
+const WBA_MAX_SIGNATURES = 8;
+const WBA_DERIVED = ["@authority", "@method", "@path", "@query", "@scheme", "@target-uri"];
+// The exact origins agent platforms sign as, from elah-gate/elah_gate/proof_registry.json (scripts/sync_copies.py).
+const SIGNERS = {"https://chatgpt.com":"openai","https://cursorusercontent.com":"xai","https://agent.bot.goog":"google","https://muse.ai":"meta","https://www.meta.com":"meta","https://api.manus.im":"meta","https://crawler.exa.ai":"exa","https://exauser.crawler.exa.ai":"exa","https://www.browserbase.com":"cloud","https://www.hyperbrowser.ai":"cloud","https://www.kernel.sh":"cloud","https://web-bot-auth.cloudflare-browser-rendering-085.workers.dev":"cloud","https://assistbot.duckduckgo.com":"other","https://you.com":"other"};
+const directories = new Map();   // origin -> { at, asked, keys: Map(thumbprint -> JWK) | null }. Only SIGNERS get here.
 
 /** Forget the cached key directories (for tests). */
 export function clearDirectoryCache() {
   directories.clear();
 }
 
-/** The family whose own platform signs as `host`: that exact host (or its "www."), never another subdomain. */
-function signingFamily(host) {
-  const name = host.replace(/^www\./, "");
-  if (Object.hasOwn(SIGNING_ALIASES, name)) return SIGNING_ALIASES[name];
-  return Object.keys(FAMILIES).find((key) => FAMILIES[key].hosts.includes(name)) ?? null;
-}
-
-async function agentKeys(host) {
-  const cached = directories.get(host);
-  if (cached && Date.now() - cached.at < (cached.keys ? WBA_CACHE_MS : WBA_RETRY_MS)) return cached.keys;
-  let keys = null;
-  try {
-    const response = await fetch(`https://${host}${WBA_PATH}`, { redirect: "manual", signal: AbortSignal.timeout(WBA_TIMEOUT_MS),
-      headers: { accept: "application/http-message-signatures-directory+json, application/json" } });
-    if (response.ok) {
-      keys = new Map();
-      for (const k of ((await response.json()).keys || []).slice(0, 50)) {
-        if (k?.kty !== "OKP" || k.crv !== "Ed25519" || typeof k.x !== "string") continue;
-        const print = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify({ crv: k.crv, kty: k.kty, x: k.x })));
-        keys.set(b64url(print), k);
-      }
-    }
-  } catch {
-    keys = null;
+/** The key `keyId` in a listed platform's directory. Kept an hour; a key id it doesn't list makes it read again, at most
+ *  once a minute. A key that was removed, or is past its own dates, counts no more. */
+async function agentKey(origin, keyId, fetchImpl) {
+  const now = Date.now();
+  let known = directories.get(origin);
+  const fresh = () => Boolean(known?.keys) && now - known.at < WBA_CACHE_MS;
+  if (!(fresh() && known.keys.has(keyId)) && !(known && now - known.asked < WBA_RETRY_MS)) {
+    const keys = await readDirectory(origin, fetchImpl);
+    known = keys ? { at: now, asked: now, keys } : { at: fresh() ? known.at : 0, asked: now, keys: fresh() ? known.keys : null };
+    directories.set(origin, known);
   }
-  keys ??= cached?.keys ?? null;                 // unreachable now: the last keys still stand
-  directories.set(host, { at: Date.now(), keys });
-  return keys;
+  const jwk = fresh() ? known.keys.get(keyId) : null;
+  if (!jwk || (typeof jwk.nbf === "number" && jwk.nbf > now / 1000) || (typeof jwk.exp === "number" && jwk.exp <= now / 1000)) return null;
+  return jwk;
 }
 
-/** The members of a structured-field dictionary header, as written: label -> value. */
+async function readDirectory(origin, fetchImpl) {
+  try {
+    const response = await fetchImpl(`${origin}${WBA_PATH}`, { redirect: "manual", signal: AbortSignal.timeout(WBA_TIMEOUT_MS),
+      headers: { accept: "application/http-message-signatures-directory+json, application/json" } });
+    if (!response.ok) return null;
+    const keys = new Map();
+    for (const k of ((await response.json()).keys || []).slice(0, 50)) {
+      if (k?.kty !== "OKP" || k.crv !== "Ed25519" || typeof k.x !== "string") continue;
+      const print = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify({ crv: k.crv, kty: k.kty, x: k.x })));
+      keys.set(b64url(print), k);
+    }
+    return keys;
+  } catch {
+    return null;
+  }
+}
+
+/** The members of a structured-field dictionary header, as written: label -> value. null when a label is repeated. */
 function members(header) {
   const out = new Map();
   for (const part of String(header || "").match(/(?:"(?:\\.|[^"\\])*"|[^,"])+/g) ?? []) {
     const eq = part.indexOf("=");
-    if (eq > 0) out.set(part.slice(0, eq).trim(), part.slice(eq + 1).trim());
+    if (eq <= 0) continue;
+    const label = part.slice(0, eq).trim();
+    if (out.has(label)) return null;
+    out.set(label, part.slice(eq + 1).trim());
   }
   return out;
 }
 
 /**
- * The family (one of `families`) whose platform verifiably signed this request, or null. The signature must be tagged
- * web-bot-auth, cover @authority, be at most ten minutes old, and verify with a key in the directory of the vendor's
- * own host. Covering only the host (what agents commonly sign) means a captured signature can be replayed on another
- * path of the same site until it expires.
+ * The family of the platform that verifiably signed this request, or null (also when two platforms did). It says who
+ * sent the request, for reports. It never allows a protected step: only the gate does that (actionProof). The signature
+ * must be tagged web-bot-auth, cover the host and its own Signature-Agent, be at most ten minutes old, and verify with
+ * a current key of an origin in SIGNERS. `url` is the address as the visitor asked for it.
  */
-export async function verifyAgent(request, url, families) {
+export async function verifyAgent(request, url, { fetchImpl = (...args) => fetch(...args) } = {}) {
+  const found = new Set();
   try {
     const signatures = members(request.headers.get("signature"));
-    for (const [label, params] of members(request.headers.get("signature-input"))) {
+    const inputs = members(request.headers.get("signature-input"));
+    const claim = (request.headers.get("signature-agent") || "").trim();
+    const claims = claim.startsWith('"') ? null : members(claim);
+    if (!signatures || !inputs || inputs.size > WBA_MAX_SIGNATURES || (!claim.startsWith('"') && !claims)) return null;
+    for (const [label, params] of inputs) {
       const list = /^\(([^)]*)\)/.exec(params);
       if (!list || !/;\s*tag="web-bot-auth"/.test(params)) continue;
       const value = /^:([A-Za-z0-9+/=_-]+):/.exec(signatures.get(label) || "");
       const keyId = /;\s*keyid="([^"]+)"/.exec(params)?.[1];
       const created = Number(/;\s*created=(\d+)/.exec(params)?.[1]);
-      const expires = /;\s*expires=(\d+)/.exec(params)?.[1];
+      const expires = Number(/;\s*expires=(\d+)/.exec(params)?.[1]);
       const alg = /;\s*alg="([^"]*)"/.exec(params)?.[1];
       const now = Date.now() / 1000;
-      if (!value || !keyId || !created || !expires || (alg && alg.toLowerCase() !== "ed25519")) continue;
-      if (created > now + WBA_SKEW_SECONDS || now - created > WBA_MAX_AGE_SECONDS || Number(expires) <= now) continue;
+      if (!value || !keyId || !created || !expires || (alg !== undefined && alg !== "ed25519")) continue;
+      if (created > now + WBA_SKEW_SECONDS || now - created > WBA_MAX_AGE_SECONDS || expires <= now) continue;
 
-      let agent = request.headers.get("signature-agent") || "";
       const lines = [];
-      const covered = [];
-      const coveredIds = [];
+      const covered = new Set();
       let readable = true;
-      for (const [component, name, extra] of list[1].matchAll(/"([^"]+)"((?:;[a-z]+(?:="[^"]*")?)*)/g)) {
+      for (const [, name, extra] of list[1].matchAll(/"([^"]+)"((?:;[a-z]+(?:=(?:"[^"]*"|[^;\s]+))?)*)/g)) {
         const key = /^;key="([^"]*)"$/.exec(extra)?.[1];
         const derived = { "@authority": url.host, "@method": request.method, "@path": url.pathname, "@scheme": url.protocol.slice(0, -1),
-                          "@query": url.search || "?", "@target-uri": request.url };
-        let found = null;
+                          "@query": url.search || "?", "@target-uri": url.href };
+        let held = null;
         if (extra && key === undefined) readable = false;
-        else if (name.startsWith("@")) found = Object.hasOwn(derived, name) ? derived[name] : null;
-        else if (key !== undefined) {
-          found = members(request.headers.get(name)).get(key) ?? null;
-          if (name === "signature-agent") agent = found ?? "";
-        } else found = request.headers.get(name)?.trim() ?? null;
-        if (found === null) readable = false;
-        covered.push(name);
-        coveredIds.push(component);
-        lines.push(`${component}: ${found}`);
+        else if (name.startsWith("@")) held = !extra && WBA_DERIVED.includes(name) ? derived[name] : null;
+        else if (key !== undefined) held = members(request.headers.get(name))?.get(key) ?? null;
+        else held = request.headers.get(name)?.trim() ?? null;
+        if (held === null) readable = false;
+        covered.add(`"${name}"${extra}`);
+        lines.push(`"${name}"${extra}: ${held}`);
       }
-      if (!readable || (!covered.includes("@authority") && !covered.includes("@target-uri"))) continue;
+      if (!readable || (!covered.has('"@authority"') && !covered.has('"@target-uri"'))) continue;
 
-      const claim = request.headers.get("signature-agent") || "";
-      if (claim.trim().startsWith('"')) {
-        if (!coveredIds.includes('"signature-agent"')) continue;
-        agent = claim;
-      } else {
-        const member = members(claim).get(label);
-        if (!member || !coveredIds.includes(`"signature-agent";key="${label}"`)) continue;
-        agent = member;
-      }
-
-      const origin = /"(https:\/\/[^"]+)"/.exec(agent)?.[1];
-      if (!origin) continue;
-      const host = new URL(origin).hostname;
-      const family = signingFamily(host);
-      if (!family || ![...families].includes(family)) continue;
-      const jwk = (await agentKeys(host))?.get(keyId);
+      // The signature must cover its own platform claim: the whole header, or in dictionary form the member with this
+      // signature's label. Somebody else's member proves nothing.
+      if (!covered.has('"signature-agent"') && !(claims && covered.has(`"signature-agent";key="${label}"`))) continue;
+      const origin = /^"(https:\/\/[^"/?#]+)\/?"$/.exec(claims ? claims.get(label) || "" : claim)?.[1];
+      if (!origin || !Object.hasOwn(SIGNERS, origin)) continue;
+      const jwk = await agentKey(origin, keyId, fetchImpl);
       if (!jwk) continue;
       const key = await crypto.subtle.importKey("jwk", { kty: "OKP", crv: "Ed25519", x: jwk.x }, { name: "Ed25519" }, false, ["verify"]);
       lines.push(`"@signature-params": ${params}`);
-      if (await crypto.subtle.verify({ name: "Ed25519" }, key, bytes(value[1]), new TextEncoder().encode(lines.join("\n")))) return family;
+      if (await crypto.subtle.verify({ name: "Ed25519" }, key, bytes(value[1]), new TextEncoder().encode(lines.join("\n")))) found.add(SIGNERS[origin]);
     }
   } catch {
     // unreadable headers or keys: not verified
   }
-  return null;
+  return found.size === 1 ? [...found][0] : null;
+}
+
+// ---- Proof for a protected step (step_up_agent_auth) -------------------------------------------------
+
+const PROOF_HEADERS = ["signature", "signature-input", "signature-agent", "content-digest", "content-type", "content-length", "date"];
+const PROOF_TIMEOUT_MS = 5000;
+
+/** The size and digests of a body exactly as received; null when it couldn't be read. */
+async function bodyFacts(data) {
+  if (!data) return null;
+  if (!data.length) return { size: 0 };
+  const digest = async (name) => btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest(name, data))));
+  return { size: data.length, "sha-256": await digest("SHA-256"), "sha-512": await digest("SHA-512") };
+}
+
+/** Everyone a request says or looks to be: `families`, and whoever else its user agent names. */
+function claimedFamilies(request, families) {
+  const ua = (request.headers.get("user-agent") || "").toLowerCase();
+  return [...new Set([...families, ...Object.keys(FAMILIES).filter((f) => FAMILIES[f].tokens.some((t) => ua.includes(t)))])].sort();
+}
+
+/**
+ * Ask the gate whether this one request is proven well enough for a protected step (POST /v1/action-proof): a listed
+ * platform's signature over this method, address and body, with a challenge nobody has used. The gate's answer; without
+ * one the step is withheld ({ privilege: false, decision }). Never throws.
+ * @param {{method: string, url: string | null, body: Uint8Array | null}} received the request as it arrived
+ */
+export async function actionProof(request, received, families, { gate, siteId, proxyKey, observe = false, fetchImpl = (...args) => fetch(...args) }) {
+  if (!gate || !siteId || !proxyKey) return { privilege: false, decision: "not_configured" };
+  try {
+    const headers = Object.fromEntries(PROOF_HEADERS.filter((h) => request.headers.has(h)).map((h) => [h, request.headers.get(h)]));
+    const asked = { action: "step_up_agent_auth", method: received.method, url: received.url, families: claimedFamilies(request, families),
+      headers, body: await bodyFacts(received.body) };
+    if (observe) {
+      try { Object.assign(asked, requestFact(request, Date.now())); } catch { /* optional reporting */ }
+    }
+    const response = await fetchImpl(`${String(gate).replace(/\/+$/, "")}/v1/action-proof?site=${encodeURIComponent(siteId)}`, {
+      method: "POST", body: JSON.stringify(asked), redirect: "manual", signal: AbortSignal.timeout(PROOF_TIMEOUT_MS),
+      headers: { "content-type": "application/json", "x-elah-site": siteId, "x-elah-proxy-key": String(proxyKey).trim() } });
+    const answer = response.status === 200 ? await response.json() : null;
+    if (typeof answer?.privilege === "boolean" && /^[a-z_]{1,40}$/.test(answer.decision)) return answer;
+  } catch {
+    // no answer: withheld
+  }
+  return { privilege: false, decision: "gate_unavailable" };
+}
+
+/**
+ * What a protected step comes to, given the gate's answer. Only a granted proof lets it through, and then the signer's
+ * own rule applies. Short of that a verified signer can only make the answer stricter (its own rule may be a block).
+ */
+function provenOutcome(proof, groups, fields) {
+  const family = Object.hasOwn(FAMILIES, proof.identity?.family ?? "") ? proof.identity.family : null;
+  const own = family && (actionOutcome(groups, [family], fields) ?? "allow");
+  const hit = family && { family, basis: "signed" };
+  if (proof.privilege === true && family) return { hit, outcome: own === "step_up_agent_auth" ? "verified" : own };
+  return { hit, outcome: own && OUTCOMES.indexOf(own) > OUTCOMES.indexOf("step_up_agent_auth") ? own : "step_up_agent_auth" };
 }
 
 // Generated from elah-gate/elah_gate/vendor_ips.json; do not fetch vendor ranges on a request.
@@ -1889,6 +2009,19 @@ export function referrerFamily(referer) {
   return AGENT_REFERRERS.find(([h]) => host === h || host.endsWith("." + h))?.[1] ?? null;
 }
 
+/** A browser name on a request that browser does not make. Silent on any doubt, because people are behind the rest.
+ *  Sec-Fetch headers come as a set: a mode with no site or dest is a library (Node's own fetch sends just the mode).
+ *  With none of them, only a current Chrome name on HTTPS counts: Chrome leaves them out on plain HTTP, and Safari had
+ *  none before 16.4. It must also ask for no HTML and carry no Referer, Origin or cookie. */
+function notABrowser(ua, request) {
+  const get = (name) => request.headers.get(name) || "";
+  if (!ua.startsWith("mozilla/") || get("sec-fetch-site") || get("sec-fetch-dest")) return false;
+  if (get("sec-fetch-mode")) return get("sec-fetch-mode").toLowerCase() !== "navigate";
+  const https = new URL(request.url).protocol === "https:";
+  return https && /chrome\/\d{3}/.test(ua) && !get("accept").toLowerCase().includes("text/html")
+    && !get("referer") && !get("origin") && !get("cookie");
+}
+
 /** { family, via } for a request that names no agent but looks like one, or null. Search engines never get here. */
 export function reportingVia(request, now = Date.now()) {
   try {
@@ -1899,12 +2032,13 @@ export function reportingVia(request, now = Date.now()) {
     if (has("signature-agent") && has("signature") && has("signature-input")) return { family: "other", via: "unknown_signer" };
     if (WELL_KNOWN.test(path)) return { family: "other", via: "well_known" };
     if (STATIC_ASSET.test(path)) return null;
-    if (!ua.trim() || HTTP_CLIENTS.some((t) => ua.includes(t))
+    if (!ua.trim() || ua === "node" || HTTP_CLIENTS.some((t) => ua.includes(t))
         || (ua.startsWith("mozilla/") && !has("sec-fetch-mode") && !has("accept-language"))) return { family: "other", via: "library" };
     const vendor = ipFamily(request.headers.get("cf-connecting-ip"), now);
     if (vendor) return { family: vendor, via: "vendor_ip" };
     const app = APP_NAMES.find(([token]) => ua.includes(token));
-    return app ? { family: app[1], via: "app_name" } : null;
+    if (app) return { family: app[1], via: "app_name" };
+    return notABrowser(ua, request) ? { family: "other", via: "library" } : null;
   } catch { return null; }
 }
 
@@ -1916,6 +2050,23 @@ const DEFAULT_MONITOR = "https://monitor.elahsecurity.com";
 const BASES = ["signed", "edge_verified", "page_marker", "declared", "fingerprint"];
 const DEFAULT_SAMPLE = 10;
 const visitReported = new Map();
+
+// Separate from the eight legacy summary slots. Never derive a request key from IP or UA.
+const pilotRequests = new WeakMap();
+// Per-isolate diagnostic totals. No visitor IDs, user agents, paths or addresses.
+const totals = { eligible: 0, signed: 0, submitted: 0, dropped: 0 };
+export function identityCounts() { return { ...totals }; }
+function requestFact(request, now) {
+  if (!pilotRequests.has(request)) {
+    const token = (request.headers.get("cookie") || "").match(/(?:^|;\s*)elah_visit=([^;]+)/)?.[1];
+    totals.eligible++;
+    if (request.headers.has("signature")) totals.signed++;
+    pilotRequests.set(request, { request_id: hex(crypto.getRandomValues(new Uint8Array(16))), observed_ms: now,
+      ...(token && token.length <= 3500 ? { visit_token: token } : {}) });
+  }
+  return pilotRequests.get(request);
+}
+
 const edgeReported = new Map();
 // The family a blocked response was blocked for, read by fetch() to report it.
 const blockedHit = new WeakMap();
@@ -1975,7 +2126,7 @@ export async function declaredVisitEvent(env, request, now = Date.now()) {
     const signatureAgent = request.headers.has("signature-agent");
     const signature = request.headers.has("signature");
     const signatureInput = request.headers.has("signature-input");
-    const signed = signatureAgent && signature && signatureInput && await verifyAgent(request, url, [family]) === family;
+    const signed = signatureAgent && signature && signatureInput && await verifyAgent(request, url) === family;
     const data = { agent: family, family, basis: signed ? "signed" : edgeFamily ? "edge_verified" : "declared", signed,
       verified_ip: verifiedFamily(ua, request.headers.get("cf-connecting-ip"), now) === family,
       entry: path, signature_agent_present: signatureAgent, signature_present: signature,
@@ -2032,26 +2183,27 @@ export async function reportViaGate(env, request, hit, fetcher = fetch, now = Da
         || (crawlerName(request) && !edgeFamily)) return false;
     const url = new URL(request.url);
     const path = url.pathname.split("/").map((part) => /\d{5,}|@/.test(part) ? ":id" : part).join("/").slice(0, 200);
-    const ip = request.headers.get("cf-connecting-ip") || "";
     const ua = request.headers.get("user-agent") || "";
-    const key = await crypto.subtle.importKey("raw", enc.encode(env.ELAH_PROXY_KEY), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-    const visit = "e" + hex(await crypto.subtle.sign("HMAC", key,
-      enc.encode(`${env.ELAH_SITE_ID}|${ip}|${ua}|${Math.floor(now / 1_800_000)}`))).slice(0, 31);
+    const visit = await stopVisit(request, env, now);
     const signatureAgent = request.headers.has("signature-agent");
     const signature = request.headers.has("signature");
     const signatureInput = request.headers.has("signature-input");
     const slot = Number.parseInt((await sha256(`${path}|${Number(signatureAgent && signature && signatureInput)}|${hit.via || ""}`)).slice(0, 8), 16) % 8;
-    id = `${visit}|gate|${slot}|${hit.via || ""}`;
+    const refused = hit.entrance === "blocked";   // a blocked request is told apart from one let in at the same path
+    id = `${visit}|gate|${slot}|${hit.via || ""}${refused ? "|blocked" : ""}`;
+    const pilot = env.ELAH_IDENTITY_PILOT === "1" ? requestFact(request, now) : null;
+    if (pilot) id = pilot.request_id + "|report";
     if (visitReported.has(id)) return false;
     if (visitReported.size >= 4096) visitReported.clear();
     visitReported.set(id, now);
     const signedHeaders = signatureAgent && signature && signatureInput;
     const family = edgeFamily || hit.family;
-    const fact = { visit, family, entry: path, method: request.method, signed: false, basis: "declared",
+    const fact = { ...pilot, visit, family, entry: path, method: request.method, signed: false, basis: "declared",
       verified_ip: hit.via === "vendor_ip" || verifiedFamily(ua, request.headers.get("cf-connecting-ip"), now) === family,
       signature_agent_present: signatureAgent, signature_present: signature, signature_input_present: signatureInput,
       mode: "invisible" };
     if (hit.via) fact.via = hit.via;
+    if (refused) Object.assign(fact, { entrance: "blocked", reference: await referenceOf(visit) });
     const ref = referrerFamily(request.headers.get("referer"));
     if (ref) fact.ref = ref;
     if (edgeFamily) fact.edge = { provider: "cloudflare", verified_bot: true, detection_id: 129220581 };
@@ -2068,9 +2220,11 @@ export async function reportViaGate(env, request, hit, fetcher = fetch, now = Da
       headers: { "content-type": "application/json", "x-elah-site": env.ELAH_SITE_ID,
                  "x-elah-proxy-key": String(env.ELAH_PROXY_KEY).trim() },
     });
+    if (pilot) totals[response.ok ? "submitted" : "dropped"]++;
     if (!response.ok) visitReported.delete(id);
     return response.ok;
   } catch {
+    if (id?.endsWith("|report")) totals.dropped++;
     if (id) visitReported.delete(id);
     return false;
   }
@@ -2096,10 +2250,12 @@ export async function reportUnknownViaGate(env, request, fetcher = fetch, now = 
     const slot = /(?:^|\/)search(?:\/|$)/i.test(path) ? "search" : "page";
     const obs = (request.headers.get("cookie") || "").match(/(?:^|;\s*)elah_visit=([^;]+)/)?.[1];
     id = `${visit}|unknown|${slot}|${obs ? "joined" : "first"}`;
+    const pilot = env.ELAH_IDENTITY_PILOT === "1" ? requestFact(request, now) : null;
+    if (pilot) id = pilot.request_id + "|report";
     if (visitReported.has(id)) return false;
     if (visitReported.size >= 4096) visitReported.clear();
     visitReported.set(id, now);
-    const fact = { visit, entry: path, method: request.method };
+    const fact = { ...pilot, visit, entry: path, method: request.method };
     const ref = referrerFamily(request.headers.get("referer"));
     if (ref) fact.ref = ref;   // an AI assistant's page sent this visitor: a flag for Monitor, never a verdict
     if (obs && obs.length <= 3500) fact.visit_token = obs;
@@ -2109,9 +2265,10 @@ export async function reportUnknownViaGate(env, request, fetcher = fetch, now = 
       headers: { "content-type": "application/json", "x-elah-site": env.ELAH_SITE_ID,
                  "x-elah-proxy-key": String(env.ELAH_PROXY_KEY).trim() },
     });
+    if (pilot) totals[response.ok ? "submitted" : "dropped"]++;
     if (!response.ok) visitReported.delete(id);
     return response.ok;
-  } catch { if (id) visitReported.delete(id); return false; }
+  } catch { if (id?.endsWith("|report")) totals.dropped++; if (id) visitReported.delete(id); return false; }
 }
 
 /** What an agent let in says about itself (family and basis), or null for anyone not calling itself an agent. */
@@ -2147,9 +2304,52 @@ function report(ctx, env, request, hit, entrance, chosen = true) {
       return;
     }
     // Through Gate every declared request receives a signed attestation; a direct Monitor key remains a fallback.
-    if (env.ELAH_PROXY_KEY && env.ELAH_GATE_URL) ctx.waitUntil(reportViaGate(env, request, hit).catch(() => false));
+    if (env.ELAH_PROXY_KEY && env.ELAH_GATE_URL) ctx.waitUntil(reportViaGate(env, request, { ...hit, entrance }).catch(() => false));
     else if (env.ELAH_MONITOR_KEY) ctx.waitUntil(reportAgentHit(env, request, { ...hit, entrance }, fetch, chosen).catch(() => false));
   } catch { /* never the visitor's problem */ }
+}
+
+/** The hashed visit a stop is filed under: the site, address, user agent and half-hour, keyed with the proxy key.
+ *  Held per request, so the page and the report name the same one. */
+const stopVisits = new WeakMap();
+async function stopVisit(request, env, now = Date.now()) {
+  let found = stopVisits.get(request);
+  if (!found) {
+    const key = await crypto.subtle.importKey("raw", enc.encode(env.ELAH_PROXY_KEY), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    found = "e" + hex(await crypto.subtle.sign("HMAC", key, enc.encode(`${env.ELAH_SITE_ID}|${request.headers.get("cf-connecting-ip") || ""}|${
+      request.headers.get("user-agent") || ""}|${Math.floor(now / 1_800_000)}`))).slice(0, 31);
+    stopVisits.set(request, found);
+  }
+  return found;
+}
+
+/** The number a stopped visitor can quote to the site's owner, who types it into ELAH Monitor. It is a hash of the
+ *  visit's hash: it says nothing about the person. */
+export async function referenceOf(visit) {
+  return (await sha256(`elah-ref:${visit}`)).slice(0, 8).toUpperCase();
+}
+
+/** `response` with the reference added to its page, JSON or text. Only when the stop is reported through the gate,
+ *  so the number can be found in Monitor; on any doubt the response goes out as it was. */
+async function withReference(request, env, response) {
+  try {
+    if (!env?.ELAH_SITE_ID || !env.ELAH_PROXY_KEY || !env.ELAH_GATE_URL || !response.body
+        || (crawlerName(request) && !trustedEdgeFamily(request))) return response;
+    const reference = await referenceOf(await stopVisit(request, env));
+    const shown = `${reference.slice(0, 4)}-${reference.slice(4)}`;
+    const type = response.headers.get("content-type") || "";
+    const copy = response.clone();
+    let body = await copy.text();
+    if (type.includes("json")) body = JSON.stringify({ ...JSON.parse(body), reference: shown });
+    else if (type.includes("html")) {
+      body = body.replace("</body>", `<p>Reference: <strong>${shown}</strong>. Give this to the website's owner if you think this is a mistake.</p></body>`);
+    } else body = `${body}\nReference: ${shown}`;
+    const headers = new Headers(response.headers);
+    headers.delete("content-length");
+    return new Response(body, { status: response.status, headers });
+  } catch {
+    return response;
+  }
 }
 
 /** The page a blocked agent gets. */
@@ -2161,14 +2361,109 @@ function blockedPage() {
 <p>If you are a person and see this page, contact the website's owner.</p></body></html>`;
 }
 
+/** Tell the gate a visitor was held at a decision (POST /v1/stop-report with the site's proxy key), so ELAH Monitor
+ *  shows it on the visit. The signals token joins it to the page visit; no address, user agent or cookie is sent.
+ *  (A blocked agent family is already reported by report().) Waits at most a second, and never throws. */
+export async function reportStop(request, env, { action, point, reference, lead }, fetcher = fetch, now = Date.now()) {
+  try {
+    if (!env?.ELAH_SITE_ID || !env.ELAH_PROXY_KEY || !env.ELAH_GATE_URL) return false;
+    const url = new URL(request.url);
+    const visit = await stopVisit(request, env, now);
+    const fact = { action, ...(point && { point }), ...(lead && { lead }), ...(reference && { reference }), visit,
+      path: url.pathname.split("/").map((part) => /\d{5,}|@/.test(part) ? ":id" : part).join("/").slice(0, 200) };
+    const signals = cookieValue(request, SIGNALS_COOKIE) || request.headers.get("x-elah-signals");
+    if (signals) fact.signals = signals;
+    const family = declaredAgent(request, learnedFamilies(env));
+    if (family) fact.family = family;
+    if (/^[A-Z]{2}$/.test(request.cf?.country || "")) fact.country = request.cf.country;
+    const gate = String(env.ELAH_GATE_URL).replace(/\/+$/, "");
+    const response = await fetcher(`${gate}/v1/stop-report?site=${encodeURIComponent(env.ELAH_SITE_ID)}`, {
+      method: "POST", body: JSON.stringify(fact), signal: AbortSignal.timeout(1000),
+      headers: { "content-type": "application/json", "x-elah-site": env.ELAH_SITE_ID,
+                 "x-elah-proxy-key": String(env.ELAH_PROXY_KEY).trim() },
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+// ---- Watching known gaps (the gate's leads.py): reported, never acted on ---------------------------------------------
+
+/** What is worth watching about a page request: it asks for Markdown (coding agents and developer tools do), or it calls
+ *  itself a search engine whose address can be checked. */
+export function requestLeads(request) {
+  try {
+    if (request.method !== "GET" || STATIC_ASSET.test(new URL(request.url).pathname)) return [];
+    const found = (request.headers.get("accept") || "").toLowerCase().includes("text/markdown") ? ["markdown_accept"] : [];
+    if (SEARCH_CRAWLERS[crawlerName(request)]?.length) found.push("fake_crawler");
+    return found;
+  } catch { return []; }
+}
+
+/** The lead for a guarded step that went on with no evidence from the page, or null for a named agent (reported already)
+ *  and a search engine. */
+export function stepLead(request, now = Date.now()) {
+  if (["GET", "HEAD", "OPTIONS"].includes(request.method) || crawlerName(request) || declaredFamily(request)) return null;
+  const via = reportingVia(request, now)?.via;
+  return via === "library" || via === "unknown_signer" ? "step_library" : "step_no_page";
+}
+
+const leadsSent = new Set();
+
+/** Send one lead to the gate, under ctx.waitUntil so the visitor never waits for it. Never throws. "fake_crawler" is
+ *  sent only when DNS says the address is not the engine's. */
+export function reportLead(ctx, env, request, lead, now = Date.now()) {
+  try {
+    if (!lead || !env?.ELAH_SITE_ID || !env.ELAH_PROXY_KEY || !env.ELAH_GATE_URL) return;
+    const key = `${env.ELAH_SITE_ID}|${lead}|${request.headers.get("cf-connecting-ip") || ""}|${
+      request.headers.get("user-agent") || ""}|${Math.floor(now / 1_800_000)}`;
+    if (leadsSent.has(key)) return;
+    if (leadsSent.size >= 4096) leadsSent.clear();
+    leadsSent.add(key);
+    ctx?.waitUntil?.((async () => {
+      if (lead === "fake_crawler" && await provenCrawler(request) !== "no") return false;
+      return reportStop(request, env, { action: "lead", lead }, fetch, now);
+    })().catch(() => false));
+  } catch { /* watching must never change the answer */ }
+}
+
+/** How the held page words a decision point's name; any other name reads as written. */
+const POINT_WORDS = { account: "open or change an account", change_account: "change an account", data_sharing: "share your data" };
+
 /** At a decision point (or several it may be): null to let the request through, or the response that holds it. */
-export async function enforce(request, url, env, at) {
+export async function enforce(request, url, env, at, ctx) {
+  const note = {};
+  let held = await decideAt(request, url, env, at, note);
+  if (!held && note.noPage) reportLead(ctx, env, request, stepLead(request));
+  if (held && note.action) {
+    // Only the page a person is shown carries a reference; a redirect (to the screening, or ELAH_CONFIRM_URL) has none.
+    if (held.status === 403 && env.ELAH_PROXY_KEY && env.ELAH_GATE_URL && env.ELAH_SITE_ID) {
+      note.reference = await referenceOf(await stopVisit(request, env));
+      held = await withReference(request, env, held);
+    }
+    await reportStop(request, env, note);
+  }
+  return held;
+}
+
+async function decideAt(request, url, env, at, note) {
   const flow = await readSignals(request, env);
   // Who passed as an agent is judged as one from then on: its pass mustn't stand in for a person's.
   const passed = await screenedAs(request, env);
   const screened = passed !== null;
-  const judged = passed === "agent" && flow?.visitor?.verdict !== "person_likely"
+  // A step nothing from the page speaks for (watched if it goes on; see stepLead).
+  note.noPage = !flow && !screened && [at].flat().some((name) => check(null, name).level !== "allow");
+  // The click-only check ("Confirm another way") stands for a person where the step is held only for want of a pointer
+  // (the gate's signed human_check) or of any evidence from the page: a screen reader's user must get through. Never a
+  // visitor that names itself an agent, and not with ELAH_WATCH_ONLY=1.
+  const cleared = passed === "assisted" && !watchOnly(env) && !declaredAgent(request) && (flow ? flow.human_check === true : true);
+  // A click-only pass that isn't cleared is held like an agent's, but is not named an agent in the words (identified).
+  const clickOnly = passed === "assisted" || passed === "unconfirmed";
+  const judged = (passed === "agent" || (clickOnly && !cleared)) && flow?.visitor?.verdict !== "person_likely"
     ? { ...flow, visitor: { ...flow?.visitor, verdict: "agent_likely" } } : flow;
+  const identified = passed === "agent" || (!clickOnly && (
+    !!declaredAgent(request) || (!!flow && (flow.visitor?.verdict === "agent_likely" || !!flow.visitor?.family))));
   const strictness = ["allow", "screen", "confirm"];
   let point = null;
   let advice = { action: "allow" };
@@ -2180,7 +2475,8 @@ export async function enforce(request, url, env, at) {
   if (advice.action === "screen") {
     // A person whose browser blocks the script has no signals, and would be sent round the screening for ever.
     // One that names itself an agent (or scores as automated) isn't taken for that person: its person is asked.
-    const bare = !flow && await screenedAs(request, env, BARE_PASS_SECONDS) === "person";
+    const recent = flow ? null : await screenedAs(request, env, BARE_PASS_SECONDS);
+    const bare = recent === "person" || (recent === "assisted" && cleared);
     if (bare && !declaredAgent(request)) return null;
     if (bare) advice = { action: "confirm" };
     // No screening to send anyone to: people go on, and an agent ELAH knows of is held for its person.
@@ -2192,6 +2488,7 @@ export async function enforce(request, url, env, at) {
       advice = { action: "confirm" };
     }
   }
+  Object.assign(note, { action: advice.action, point });
   const back = localPath(request.method === "GET" ? url.pathname + url.search : refererPath(request, url), url);
   if (advice.action === "screen") {
     const nonce = randomId();
@@ -2208,7 +2505,7 @@ export async function enforce(request, url, env, at) {
     to.searchParams.set("next", back);
     return new Response(null, { status: 303, headers: { location: to.toString(), "cache-control": "no-store" } });
   }
-  return new Response(confirmPage(point, back), { status: 403, headers: {
+  return new Response(confirmPage(point, back, identified), { status: 403, headers: {
     "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
 }
 
@@ -2237,12 +2534,19 @@ export function localPath(path, url) {
   }
 }
 
-/** The built-in page shown when a person must confirm an agent's step. */
-function confirmPage(point, back) {
+/**
+ * The built-in page shown when a person must confirm a step. It says "An AI agent" only when ELAH identified one; a visitor
+ * held merely because no person was confirmed gets the neutral sentence.
+ */
+function confirmPage(point, back, identified = false) {
+  const action = `<strong>${escapeAttr(POINT_WORDS[point] || point.replace(/_/g, " "))}</strong>`;
+  const lead = identified
+    ? `An AI agent is trying to ${action} on this website for you. This site asks a person to confirm that step.`
+    : `We couldn't confirm that a person is doing this: ${action}. This site asks a person to confirm that step.`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Your approval is needed</title></head>
 <body style="font-family: system-ui, sans-serif; max-width: 34rem; margin: 3rem auto; padding: 0 1rem; line-height: 1.5">
 <h1>Your approval is needed</h1>
-<p>An AI agent is trying to <strong>${escapeAttr(point.replace(/_/g, " "))}</strong> on this website for you. This site asks a person to confirm that step.</p>
+<p>${lead}</p>
 <p>If you are the person it works for, finish this step yourself, or ask the site to confirm it with you.</p>
 <p><a href="${escapeAttr(back)}">Go back</a></p></body></html>`;
 }
@@ -2257,7 +2561,8 @@ export async function screenedReturn(request, url, env) {
   const headers = new Headers({ location: safeNext, "cache-control": "no-store" });
   headers.append("set-cookie", `${NONCE_COOKIE}=; Path=${RETURN_PATH}; Max-Age=0; HttpOnly; Secure; SameSite=Lax`);
   if (passed) {
-    const kind = claims.elah.outcome === "passed_human" ? "person" : "agent";
+    const outcome = claims.elah.outcome;
+    const kind = outcome === "passed_human" ? "person" : outcome === "passed_assisted" ? (watchOnly(env) ? "unconfirmed" : "assisted") : "agent";
     const value = `${randomId()}.${Math.floor(Date.now() / 1000) + SCREENED_SECONDS}.${kind}`;
     headers.append("set-cookie", `${SCREENED_COOKIE}=${value}.${await hmac(env, `screened:${env.ELAH_SITE_ID}:${value}`)}; Path=/; Max-Age=${SCREENED_SECONDS}; HttpOnly; Secure; SameSite=Lax`);
   } else if (claims) {
