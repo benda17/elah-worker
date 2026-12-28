@@ -66,7 +66,7 @@
 
 // ---- Settings ------------------------------------------------------------------------------------
 
-export const PREFIX = "/elah";
+const PREFIX = "/elah";
 // This Worker's version, told to the gate (x-elah-worker) so ELAH Monitor can say what the site enforces.
 // 2: entrance rules. 3: search engines proven, decision points matched however the address is written.
 // 4: a pass says who passed and when it ends. 5: a decision point never depends on ELAH being up.
@@ -79,7 +79,7 @@ export const PREFIX = "/elah";
 // 18: thin shell: ELAH_TOKEN (elahtk1.) replaces the site id and proxy key, and the dashboard's signed config (points, enforce,
 //     GET {gate}/v1/config/{site}, Ed25519 verified against a pinned key) is cached and fails open.
 // 25: a request this Worker turned away, reported through the gate, says so (entrance=blocked).
-export const WORKER_VERSION = 31;
+const WORKER_VERSION = 32;
 export const GATE_COOKIES = ["elah_gate", "elah_obs"];
 // The only visitor headers the gate gets, besides the x-elah-* ones below (same as Naviyahu's elah_proxy).
 // Signature headers carry a signed agent's identity (Web Bot Auth); the gate verifies them.
@@ -92,7 +92,7 @@ const AUTOMATED_BELOW = 30;
 const UNAVAILABLE = "The screening is unavailable right now. Try again shortly.";
 
 // The owner's policy at the edge.
-export const RETURN_PATH = "/elah/return";   // where the gate sends a screened visitor back
+const RETURN_PATH = "/elah/return";   // where the gate sends a screened visitor back
 const SIGNALS_COOKIE = "elah_signals";       // the gate's signed signals (set by the gate through /elah)
 const SCREENED_COOKIE = "elah_screened";     // signed by the Worker: this visitor passed the screening
 const NONCE_COOKIE = "elah_nonce";           // the one-time nonce of a screening round trip
@@ -120,10 +120,10 @@ const DEFAULT_POLICY = {
 
 // ---- Install token and signed config (thin shell) ------------------------------------------------
 
-export const DEFAULT_GATE = "https://gate.elahsecurity.com";
+const DEFAULT_GATE = "https://gate.elahsecurity.com";
 // The release-signing public key (base64url, raw 32 bytes), pinned at build time. Empty until the first key is issued: with
 // no pinned key a config is never trusted. ELAH_RELEASE_KEY can set it (tests, or a self-hosted gate).
-export const PINNED_RELEASE_KEY = "r4mX4NSZJ8716MayZWP-PrHhP1HqRjDH0IqcivUwc3U";
+const PINNED_RELEASE_KEY = "r4mX4NSZJ8716MayZWP-PrHhP1HqRjDH0IqcivUwc3U";
 const CONFIG_FRESH_MS = 300_000;     // a config is reused this long without asking again
 const CONFIG_RETRY_MS = 30_000;      // after a failed fetch, wait this long before asking again
 const CONFIG_TIMEOUT_MS = 1500;
@@ -1710,7 +1710,7 @@ function agentAuthStepUp(request, proof, hasBody) {
 
 // ---- The human handoff
 
-export const HANDOFF_PATH = "/elah/handoff";
+const HANDOFF_PATH = "/elah/handoff";
 const HANDOFF_SECONDS = 900;
 const handoffSecret = (env) => env?.ELAH_WORKER_SECRET || env?.ELAH_PROXY_KEY || null;
 
@@ -2659,3 +2659,9 @@ export function check(flow, point, { screened = false, policy } = {}) {
   }
   return screened ? decide("allow", ["passed the ELAH screening"]) : decide("screen", ["not enough evidence about this visitor"]);
 }
+
+// Cloudflare takes a named export only as a handler or an object, and the local runtime (wrangler dev) refuses a
+// plain text or number. So these are exported together.
+export const CONSTANTS = Object.freeze({
+  PREFIX, WORKER_VERSION, RETURN_PATH, DEFAULT_GATE, PINNED_RELEASE_KEY, HANDOFF_PATH,
+});
