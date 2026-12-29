@@ -62,7 +62,7 @@
 //                         visitor held at a decision point. It gets ?action= (the point), ?next= (the page to go back to) and
 //                         ?ticket=. When you have confirmed the person, send the same browser to
 //                         /elah/confirmed?ticket=TICKET&proof=PROOF&next=NEXT, where PROOF is the lower-case hex HMAC-SHA256 of
-//                         "confirmed:" + TICKET with ELAH_CONFIRM_SECRET: that step is then open to it for 15 minutes. Unset: a
+//                         "confirmed:" + TICKET with ELAH_CONFIRM_SECRET: that step is then open to it, from the same address, for 5 minutes and 3 tries. Unset: a
 //                         built-in page with no way on, also for a real person held by mistake (README, "A way through")
 //   ELAH_CONFIRM_SECRET   optional, the secret your site signs that proof with (default: ELAH_WORKER_SECRET)
 //   ELAH_AGENT_FORKS      optional JSON map of fork -> CSS selector, applied to agent-like visitors only:
@@ -89,7 +89,7 @@ const PREFIX = "/elah";
 // 18: thin shell: ELAH_TOKEN (elahtk1.) replaces the site id and proxy key, and the dashboard's signed config (points, enforce,
 //     GET {gate}/v1/config/{site}, Ed25519 verified against a pinned key) is cached and fails open.
 // 25: a request this Worker turned away, reported through the gate, says so (entrance=blocked).
-const WORKER_VERSION = 33;
+const WORKER_VERSION = 34;
 export const GATE_COOKIES = ["elah_gate", "elah_obs"];
 // The only visitor headers the gate gets, besides the x-elah-* ones below (same as Naviyahu's elah_proxy).
 // Signature headers carry a signed agent's identity (Web Bot Auth); the gate verifies them.
@@ -110,7 +110,9 @@ const CONFIRMED_PATH = "/elah/confirmed";    // where the site sends a person it
 const TICKET_COOKIE = "elah_confirm";        // the ticket of a confirmation under way: only this browser can use it
 const CONFIRMED_COOKIE = "elah_confirmed";   // signed by the Worker: the site confirmed a person for this decision point
 const TICKET_SECONDS = 1800;                 // how long a person has to confirm
-const CONFIRMED_SECONDS = 900;               // how long the confirmed step stays open to them
+const CONFIRMED_SECONDS = 300;               // how long the confirmed step stays open to them
+const CONFIRMED_USES = 3;                    // how often: a failed payment can be tried again, a stolen pass can't be farmed
+const passUses = new Map();                  // ticket id -> [times used, forget after]; per isolate, so a ceiling, not a count
 const NONCE_SECONDS = 1800;
 const SCREENED_SECONDS = 3600;
 const BARE_PASS_SECONDS = 300;               // how long a person's pass counts for a visitor without signals
@@ -1001,16 +1003,33 @@ function sameText(given, wanted) {
   return diff === 0;
 }
 
-/** A signed "ID.EXPIRES.POINT.MAC" that is genuine and unexpired, as { point, expires }, or null. */
-async function openSigned(text, label, env) {
+/** A signed "ID.EXPIRES.POINT.MAC" that is genuine and unexpired, as { id, point, expires }, or null. `bound` is signed
+ *  with it but not written in it: a pass is bound to the visitor it was given to (visitorBinding). */
+async function openSigned(text, label, env, bound = "") {
   const [id, expires, point, mac, more] = String(text || "").split(".");
   if (more !== undefined || !mac || !/^\d{1,12}$/.test(expires) || !(Number(expires) * 1000 > Date.now())) return null;
-  return sameText(mac, await hmacHex(env.ELAH_WORKER_SECRET, `${label}:${env.ELAH_SITE_ID}:${id}.${expires}.${point}`)) ? { point, expires: Number(expires) } : null;
+  return sameText(mac, await hmacHex(env.ELAH_WORKER_SECRET, `${label}:${env.ELAH_SITE_ID}:${id}.${expires}.${point}${bound}`))
+    ? { id, point, expires: Number(expires) } : null;
 }
 
-async function signed(label, point, seconds, env) {
-  const value = `${randomId()}.${Math.floor(Date.now() / 1000) + seconds}.${point}`;
-  return `${value}.${await hmacHex(env.ELAH_WORKER_SECRET, `${label}:${env.ELAH_SITE_ID}:${value}`)}`;
+async function signed(label, point, seconds, env, id = randomId(), bound = "") {
+  const value = `${id}.${Math.floor(Date.now() / 1000) + seconds}.${point}`;
+  return `${value}.${await hmacHex(env.ELAH_WORKER_SECRET, `${label}:${env.ELAH_SITE_ID}:${value}${bound}`)}`;
+}
+
+/** The address and browser a pass is tied to: copied to another, it opens nothing. */
+function visitorBinding(request) {
+  return `\n${request.headers.get("cf-connecting-ip") || ""}\n${request.headers.get("user-agent") || ""}`;
+}
+
+/** One more use of the pass from ticket `id`; false once it has had its three, also when the ticket mints it again. */
+function takeUse(id) {
+  const now = Date.now();
+  for (const [key, [, until]] of passUses) if (until < now || passUses.size > 5000) passUses.delete(key);
+  const used = passUses.get(id)?.[0] ?? 0;
+  if (used >= CONFIRMED_USES) return false;
+  passUses.set(id, [used + 1, now + (TICKET_SECONDS + CONFIRMED_SECONDS) * 1000]);
+  return true;
 }
 
 /** Send a held visitor to the site's own confirmation, with a ticket only this browser can come back with. */
@@ -1040,13 +1059,14 @@ export async function confirmedReturn(request, url, env, ctx) {
   reportLead(ctx, env, request, "shop_confirmed");
   const headers = new Headers({ location: next, "cache-control": "no-store" });
   headers.append("set-cookie", `${TICKET_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`);
-  headers.append("set-cookie", `${CONFIRMED_COOKIE}=${await signed("confirmed-pass", found.point, CONFIRMED_SECONDS, env)}; Path=/; Max-Age=${CONFIRMED_SECONDS}; HttpOnly; Secure; SameSite=Lax`);
+  headers.append("set-cookie", `${CONFIRMED_COOKIE}=${await signed("confirmed-pass", found.point, CONFIRMED_SECONDS, env, found.id, visitorBinding(request))}; Path=/; Max-Age=${CONFIRMED_SECONDS}; HttpOnly; Secure; SameSite=Lax`);
   return new Response(null, { status: 303, headers });
 }
 
-/** The decision point the site confirmed a person for, by this browser's cookie, or null. */
-async function confirmedPoint(request, env) {
-  return (await openSigned(cookieValue(request, CONFIRMED_COOKIE), "confirmed-pass", env))?.point ?? null;
+/** The site's confirmation, if this browser's cookie holds one for one of `points` with a use left: that point, else null. */
+async function confirmedPoint(request, env, points) {
+  const found = await openSigned(cookieValue(request, CONFIRMED_COOKIE), "confirmed-pass", env, visitorBinding(request));
+  return found && points.includes(found.point) && takeUse(found.id) ? found.point : null;
 }
 
 /** A random id (18 bytes, base64url). */
@@ -2589,7 +2609,7 @@ async function decideAt(request, url, env, at, note) {
   const strictness = ["allow", "screen", "confirm"];
   // What the site itself had a person confirm is that person's, whatever ELAH made of the visit. Never for an agent family the
   // owner blocks (here one its signals name): no confirmation lets that one in.
-  const confirmed = flow?.policy?.entry === "block" ? null : await confirmedPoint(request, env);
+  const confirmed = flow?.policy?.entry === "block" ? null : await confirmedPoint(request, env, [at].flat());
   at = [at].flat().filter((name) => name !== confirmed);
   if (!at.length) { note.noPage = false; return null; }
   let point = null;
