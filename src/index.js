@@ -31,6 +31,10 @@
 //                         e.g. {"pay": "form[action*=checkout] button[type=submit]"}
 //   ELAH_GATE_TIMEOUT_MS  optional, how long to wait for the gate (default 10000)
 //   ELAH_ENFORCE          optional, "1" to act on ELAH's recommendation at ELAH_POINTS (needs ELAH_WORKER_SECRET)
+//                         "log": hold nobody, but work out at each step what holding would have done (let through, asked to
+//                         press and hold, or stopped) and tell the gate, for ELAH Monitor to compare with who then paid. Try this
+//                         first. It needs ELAH_PROXY_KEY and no ELAH_WORKER_SECRET. Only that answer, the step's name and the
+//                         visit are sent, never anything typed. (ELAH_WATCH_ONLY is something else: holds stay on)
 //   ELAH_POINTS           JSON map of decision name -> "METHOD /path" (a trailing * matches the rest),
 //                         e.g. {"pay": "POST /checkout*", "export_data": "GET /account/export"}
 //   Reporting agents: with ELAH_GATE_URL, ELAH_SITE_ID and ELAH_PROXY_KEY (already set) the Worker tells the gate about each
@@ -54,7 +58,13 @@
 //   ELAH_WATCH_ONLY       optional, "1" to only record the known gaps (ELAH-142). Unset: someone who passed the screening's
 //                         click-only check ("Confirm another way") may take a step held only for want of a pointer or of
 //                         page evidence; it is not then asked to approve it
-//   ELAH_CONFIRM_URL      optional, where to send a visitor whose user must confirm (default: a built-in page)
+//   ELAH_CONFIRM_URL      recommended with ELAH_ENFORCE: your own page that confirms a person (for example by an emailed link), for a
+//                         visitor held at a decision point. It gets ?action= (the point), ?next= (the page to go back to) and
+//                         ?ticket=. When you have confirmed the person, send the same browser to
+//                         /elah/confirmed?ticket=TICKET&proof=PROOF&next=NEXT, where PROOF is the lower-case hex HMAC-SHA256 of
+//                         "confirmed:" + TICKET with ELAH_CONFIRM_SECRET: that step is then open to it for 15 minutes. Unset: a
+//                         built-in page with no way on, also for a real person held by mistake (README, "A way through")
+//   ELAH_CONFIRM_SECRET   optional, the secret your site signs that proof with (default: ELAH_WORKER_SECRET)
 //   ELAH_AGENT_FORKS      optional JSON map of fork -> CSS selector, applied to agent-like visitors only:
 //                         {"consent": "input[name=newsletter]"} pre-ticks that box (a pre-ticked consent fork)
 //   ELAH_AGENT_VIEW       optional, "compact" removes [data-elah=ad] elements for agent-like visitors (the owner's
@@ -79,7 +89,7 @@ const PREFIX = "/elah";
 // 18: thin shell: ELAH_TOKEN (elahtk1.) replaces the site id and proxy key, and the dashboard's signed config (points, enforce,
 //     GET {gate}/v1/config/{site}, Ed25519 verified against a pinned key) is cached and fails open.
 // 25: a request this Worker turned away, reported through the gate, says so (entrance=blocked).
-const WORKER_VERSION = 32;
+const WORKER_VERSION = 33;
 export const GATE_COOKIES = ["elah_gate", "elah_obs"];
 // The only visitor headers the gate gets, besides the x-elah-* ones below (same as Naviyahu's elah_proxy).
 // Signature headers carry a signed agent's identity (Web Bot Auth); the gate verifies them.
@@ -96,6 +106,11 @@ const RETURN_PATH = "/elah/return";   // where the gate sends a screened visitor
 const SIGNALS_COOKIE = "elah_signals";       // the gate's signed signals (set by the gate through /elah)
 const SCREENED_COOKIE = "elah_screened";     // signed by the Worker: this visitor passed the screening
 const NONCE_COOKIE = "elah_nonce";           // the one-time nonce of a screening round trip
+const CONFIRMED_PATH = "/elah/confirmed";    // where the site sends a person it has confirmed (ELAH_CONFIRM_URL)
+const TICKET_COOKIE = "elah_confirm";        // the ticket of a confirmation under way: only this browser can use it
+const CONFIRMED_COOKIE = "elah_confirmed";   // signed by the Worker: the site confirmed a person for this decision point
+const TICKET_SECONDS = 1800;                 // how long a person has to confirm
+const CONFIRMED_SECONDS = 900;               // how long the confirmed step stays open to them
 const NONCE_SECONDS = 1800;
 const SCREENED_SECONDS = 3600;
 const BARE_PASS_SECONDS = 300;               // how long a person's pass counts for a visitor without signals
@@ -249,6 +264,7 @@ export async function effectiveEnv(env, ctx) {
       const set = (value) => value !== undefined && value !== null && value !== "";
       if (!set(env.ELAH_POINTS) && config.points && typeof config.points === "object") out.ELAH_POINTS = config.points;
       if (!set(env.ELAH_ENFORCE) && typeof config.enforce === "boolean") out.ELAH_ENFORCE = config.enforce ? "1" : "0";
+      if (!set(env.ELAH_ENFORCE) && config.enforce === "log") out.ELAH_ENFORCE = "log";
     }
     return out;
   } catch {
@@ -271,6 +287,7 @@ export default {
     // The order matters: /elah/return is under /elah but is the Worker's own; decision points are checked
     // before the request reaches the site.
     if (url.pathname === RETURN_PATH) return screenedReturn(request, url, env);
+    if (url.pathname === CONFIRMED_PATH) return confirmedReturn(request, url, env, ctx);
     if (url.pathname === HANDOFF_PATH) {
       const handed = await handoff(url, env);
       if (handed) return handed;
@@ -313,8 +330,9 @@ export default {
       report(ctx, env, request, (wouldBlock && blockedHit.get(blocked)) || (action?.hit ?? allowedHit(request, env)), "allowed",
              watched || sampleOne(env));
     }
-    const at = enforcing(env) ? matchPoints(request, url, env) : [];
-    if (at.length) {
+    const at = enforcing(env) || logging(env) ? matchPoints(request, url, env) : [];
+    if (at.length && logging(env)) ctx?.waitUntil?.(logHold(request, env, at));
+    else if (at.length) {
       const held = await enforce(request, url, env, at, ctx);
       if (held) return held;
     }
@@ -673,6 +691,11 @@ function enforcing(env) {
   return env?.ELAH_ENFORCE === "1" && !!env.ELAH_WORKER_SECRET && !!env.ELAH_SITE_ID;
 }
 
+/** True when the Worker only records what holding would do (ELAH_ENFORCE=log). */
+function logging(env) {
+  return env?.ELAH_ENFORCE === "log" && !!env.ELAH_SITE_ID && !!env.ELAH_PROXY_KEY && !!env.ELAH_GATE_URL;
+}
+
 /** ELAH_FAIL_CLOSED as a list of decision point names ([] when unset or unreadable: fail open). */
 export function failClosed(env) {
   let value = env?.ELAH_FAIL_CLOSED;
@@ -959,6 +982,71 @@ async function screenedAs(request, env, within = SCREENED_SECONDS) {
   const [id, expires, kind, mac] = value.split(".");
   if (!id || !mac || mac !== await hmac(env, `screened:${env.ELAH_SITE_ID}:${id}.${expires}.${kind}`)) return null;
   return (Number(expires) - SCREENED_SECONDS + within) * 1000 > Date.now() ? kind : null;
+}
+
+// ---- The site's own confirmation (ELAH_CONFIRM_URL) --------------------------------------------------------------
+// The same tickets, proofs and passes in every kit: integrations/confirm_cases.json.
+
+/** The lower-case hex HMAC-SHA256 of `value`. */
+async function hmacHex(secret, value) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(value));
+  return [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** `given` is `wanted`, compared without telling by the time it takes how much of it was right. */
+function sameText(given, wanted) {
+  let diff = given.length ^ wanted.length;
+  for (let i = 0; i < wanted.length; i += 1) diff |= (given.charCodeAt(i) || 0) ^ wanted.charCodeAt(i);
+  return diff === 0;
+}
+
+/** A signed "ID.EXPIRES.POINT.MAC" that is genuine and unexpired, as { point, expires }, or null. */
+async function openSigned(text, label, env) {
+  const [id, expires, point, mac, more] = String(text || "").split(".");
+  if (more !== undefined || !mac || !/^\d{1,12}$/.test(expires) || !(Number(expires) * 1000 > Date.now())) return null;
+  return sameText(mac, await hmacHex(env.ELAH_WORKER_SECRET, `${label}:${env.ELAH_SITE_ID}:${id}.${expires}.${point}`)) ? { point, expires: Number(expires) } : null;
+}
+
+async function signed(label, point, seconds, env) {
+  const value = `${randomId()}.${Math.floor(Date.now() / 1000) + seconds}.${point}`;
+  return `${value}.${await hmacHex(env.ELAH_WORKER_SECRET, `${label}:${env.ELAH_SITE_ID}:${value}`)}`;
+}
+
+/** Send a held visitor to the site's own confirmation, with a ticket only this browser can come back with. */
+async function toConfirmation(request, url, env, point, back) {
+  const to = new URL(env.ELAH_CONFIRM_URL, url.origin);
+  to.searchParams.set("action", point);
+  to.searchParams.set("next", back);
+  // A ticket already out stays the one: pressing again must not make a link the person was already sent useless.
+  const had = cookieValue(request, TICKET_COOKIE), open = await openSigned(had, "confirm", env);
+  const ticket = open?.point === point && open.expires > Date.now() / 1000 + 600 ? had : await signed("confirm", point, TICKET_SECONDS, env);
+  to.searchParams.set("ticket", ticket);
+  return new Response(null, { status: 303, headers: { location: to.toString(), "cache-control": "no-store",
+    "set-cookie": `${TICKET_COOKIE}=${ticket}; Path=/; Max-Age=${TICKET_SECONDS}; HttpOnly; Secure; SameSite=Lax` } });
+}
+
+/** /elah/confirmed: the site confirmed the person who holds this ticket, so its step is open to this browser for a while. */
+export async function confirmedReturn(request, url, env, ctx) {
+  const next = localPath(url.searchParams.get("next"), url);
+  if (!enforcing(env)) return new Response(null, { status: 303, headers: { location: next, "cache-control": "no-store" } });
+  const ticket = url.searchParams.get("ticket") || "";
+  const found = await openSigned(ticket, "confirm", env);
+  const proof = found && await hmacHex(env.ELAH_CONFIRM_SECRET || env.ELAH_WORKER_SECRET, `confirmed:${ticket}`);
+  if (!found || cookieValue(request, TICKET_COOKIE) !== ticket || !sameText(url.searchParams.get("proof") || "", proof)) {
+    return new Response(confirmFailedPage(next), { status: 403, headers: {
+      "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+  }
+  reportLead(ctx, env, request, "shop_confirmed");
+  const headers = new Headers({ location: next, "cache-control": "no-store" });
+  headers.append("set-cookie", `${TICKET_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`);
+  headers.append("set-cookie", `${CONFIRMED_COOKIE}=${await signed("confirmed-pass", found.point, CONFIRMED_SECONDS, env)}; Path=/; Max-Age=${CONFIRMED_SECONDS}; HttpOnly; Secure; SameSite=Lax`);
+  return new Response(null, { status: 303, headers });
+}
+
+/** The decision point the site confirmed a person for, by this browser's cookie, or null. */
+async function confirmedPoint(request, env) {
+  return (await openSigned(cookieValue(request, CONFIRMED_COOKIE), "confirmed-pass", env))?.point ?? null;
 }
 
 /** A random id (18 bytes, base64url). */
@@ -2369,12 +2457,12 @@ function blockedPage() {
 /** Tell the gate a visitor was held at a decision (POST /v1/stop-report with the site's proxy key), so ELAH Monitor
  *  shows it on the visit. The signals token joins it to the page visit; no address, user agent or cookie is sent.
  *  (A blocked agent family is already reported by report().) Waits at most a second, and never throws. */
-export async function reportStop(request, env, { action, point, reference, lead }, fetcher = fetch, now = Date.now()) {
+export async function reportStop(request, env, { action, point, reference, lead, would }, fetcher = fetch, now = Date.now()) {
   try {
     if (!env?.ELAH_SITE_ID || !env.ELAH_PROXY_KEY || !env.ELAH_GATE_URL) return false;
     const url = new URL(request.url);
     const visit = await stopVisit(request, env, now);
-    const fact = { action, ...(point && { point }), ...(lead && { lead }), ...(reference && { reference }), visit,
+    const fact = { action, ...(point && { point }), ...(lead && { lead }), ...(would && { would }), ...(reference && { reference }), visit,
       path: url.pathname.split("/").map((part) => /\d{5,}|@/.test(part) ? ":id" : part).join("/").slice(0, 200) };
     const signals = cookieValue(request, SIGNALS_COOKIE) || request.headers.get("x-elah-signals");
     if (signals) fact.signals = signals;
@@ -2436,6 +2524,33 @@ export function reportLead(ctx, env, request, lead, now = Date.now()) {
 /** How the held page words a decision point's name; any other name reads as written. */
 const POINT_WORDS = { account: "open or change an account", change_account: "change an account", data_sharing: "share your data" };
 
+/**
+ * What holding would do to this visitor here, had it been on: "pass" (goes on and sees nothing), "check" (is asked to press
+ * and hold a button first) or "stop" (is refused until a person is confirmed), at the point where it is strictest. The first
+ * answer a visitor would get; whether someone then passes the check can only be known with holds on.
+ */
+export function wouldHold(request, flow, at) {
+  const strictness = ["pass", "check", "stop"];
+  let found = { point: [at].flat()[0], would: "pass" };
+  for (const point of [at].flat()) {
+    const advice = check(flow, point);
+    const known = isAgent(flow) || !!declaredAgent(request);     // the screening shows these no check: they come back held
+    const faked = (flow?.flags || []).includes("simulated_human_input") || flow?.intent?.honesty?.status === "dishonest";
+    const would = advice.action === "allow" || (known && !faked && advice.level === "check") ? "pass"
+      : advice.action === "confirm" || known || faked ? "stop" : "check";
+    if (strictness.indexOf(would) > strictness.indexOf(found.would)) found = { point, would };
+  }
+  return found;
+}
+
+/** Tell the gate what holding would have done here (ELAH_ENFORCE=log). The visitor never waits for it, and nothing changes for them. */
+async function logHold(request, env, at) {
+  try {
+    const { point, would } = wouldHold(request, await readSignals(request, env), at);
+    return await reportStop(request, env, { action: "would", would, point });
+  } catch { return false; }
+}
+
 /** At a decision point (or several it may be): null to let the request through, or the response that holds it. */
 export async function enforce(request, url, env, at, ctx) {
   const note = {};
@@ -2462,7 +2577,9 @@ async function decideAt(request, url, env, at, note) {
   // The click-only check ("Confirm another way") stands for a person where the step is held only for want of a pointer
   // (the gate's signed human_check) or of any evidence from the page: a screen reader's user must get through. Never a
   // visitor that names itself an agent, and not with ELAH_WATCH_ONLY=1.
-  const cleared = passed === "assisted" && !watchOnly(env) && !declaredAgent(request) && (flow ? flow.human_check === true : true);
+  // ("clicks_enough": false says the press was one a screen reader makes and desktop automation can too: the site confirms.)
+  const cleared = passed === "assisted" && !watchOnly(env) && !declaredAgent(request)
+    && (flow ? flow.human_check === true && flow.clicks_enough !== false : true);
   // A click-only pass that isn't cleared is held like an agent's, but is not named an agent in the words (identified).
   const clickOnly = passed === "assisted" || passed === "unconfirmed";
   const judged = (passed === "agent" || (clickOnly && !cleared)) && flow?.visitor?.verdict !== "person_likely"
@@ -2470,6 +2587,11 @@ async function decideAt(request, url, env, at, note) {
   const identified = passed === "agent" || (!clickOnly && (
     !!declaredAgent(request) || (!!flow && (flow.visitor?.verdict === "agent_likely" || !!flow.visitor?.family))));
   const strictness = ["allow", "screen", "confirm"];
+  // What the site itself had a person confirm is that person's, whatever ELAH made of the visit. Never for an agent family the
+  // owner blocks (here one its signals name): no confirmation lets that one in.
+  const confirmed = flow?.policy?.entry === "block" ? null : await confirmedPoint(request, env);
+  at = [at].flat().filter((name) => name !== confirmed);
+  if (!at.length) { note.noPage = false; return null; }
   let point = null;
   let advice = { action: "allow" };
   for (const name of [at].flat()) {
@@ -2497,19 +2619,16 @@ async function decideAt(request, url, env, at, note) {
   const back = localPath(request.method === "GET" ? url.pathname + url.search : refererPath(request, url), url);
   if (advice.action === "screen") {
     const nonce = randomId();
-    const returnUrl = `${url.origin}${RETURN_PATH}?${new URLSearchParams({ next: back })}`;
+    // A form post is lost on the way to the screening: the return page says so ("again").
+    const again = !["GET", "HEAD"].includes(request.method);
+    const returnUrl = `${url.origin}${RETURN_PATH}?${new URLSearchParams({ next: back, ...(again && { again: "1" }), ...(env.ELAH_CONFIRM_URL && { at: point }) })}`;
     const target = `${PREFIX}/gate?${new URLSearchParams({ site: env.ELAH_SITE_ID, return: returnUrl, nonce })}`;
     return new Response(null, { status: 303, headers: {
       location: target, "cache-control": "no-store",
       "set-cookie": `${NONCE_COOKIE}=${nonce}; Path=${RETURN_PATH}; Max-Age=${NONCE_SECONDS}; HttpOnly; Secure; SameSite=Lax`,
     } });
   }
-  if (env.ELAH_CONFIRM_URL) {
-    const to = new URL(env.ELAH_CONFIRM_URL, url.origin);
-    to.searchParams.set("action", point);
-    to.searchParams.set("next", back);
-    return new Response(null, { status: 303, headers: { location: to.toString(), "cache-control": "no-store" } });
-  }
+  if (env.ELAH_CONFIRM_URL && flow?.policy?.entry !== "block") return toConfirmation(request, url, env, point, back);
   return new Response(confirmPage(point, back, identified), { status: 403, headers: {
     "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
 }
@@ -2556,6 +2675,15 @@ function confirmPage(point, back, identified = false) {
 <p><a href="${escapeAttr(back)}">Go back</a></p></body></html>`;
 }
 
+/** The page for a confirmation that doesn't count: another browser, too late, or not the site's. */
+function confirmFailedPage(next) {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>This confirmation didn't work</title></head>
+<body style="font-family: system-ui, sans-serif; max-width: 34rem; margin: 3rem auto; padding: 0 1rem; line-height: 1.5">
+<h1>This confirmation didn't work</h1>
+<p>Open the link in the same browser you were using on this website, within 30 minutes.</p>
+<p>If that isn't possible, <a href="${escapeAttr(next)}">go back to the website</a> and try the step again to start a new confirmation.</p></body></html>`;
+}
+
 /** The gate sends the visitor back here after the screening; a passing report marks the visit as screened. */
 export async function screenedReturn(request, url, env) {
   const safeNext = localPath(url.searchParams.get("next"), url);
@@ -2571,10 +2699,40 @@ export async function screenedReturn(request, url, env) {
     const value = `${randomId()}.${Math.floor(Date.now() / 1000) + SCREENED_SECONDS}.${kind}`;
     headers.append("set-cookie", `${SCREENED_COOKIE}=${value}.${await hmac(env, `screened:${env.ELAH_SITE_ID}:${value}`)}; Path=/; Max-Age=${SCREENED_SECONDS}; HttpOnly; Secure; SameSite=Lax`);
   } else if (claims) {
+    // Not passed: the site can still confirm the person (the point only names the step; the ticket proves nothing yet).
+    const at = url.searchParams.get("at") || "";
+    if (env.ELAH_CONFIRM_URL && nonce && claims.nonce === nonce && /^[A-Za-z0-9_-]{1,40}$/.test(at)) return toConfirmation(request, url, env, at, safeNext);
     return new Response(confirmPage("continue", safeNext), { status: 403, headers: {
       "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
   }
+  if (passed && url.searchParams.has("again")) {
+    headers.delete("location");
+    headers.set("content-type", "text/html; charset=utf-8");
+    headers.set("x-elah", "screened-again");
+    return new Response(againPage(safeNext), { headers });
+  }
   return new Response(null, { status: 303, headers });
+}
+
+/** Back from the screening after a form post: nothing was sent, and the visitor has to know it. Going back in the history
+ *  keeps what they typed where the browser still has it; without script the link loads the form again. The check's own pages
+ *  lie in between (the gate's human.html counts them): one step back would only show the check again. The Node kit's too. */
+function againPage(back) {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Please send it again</title></head>
+<body style="font-family: system-ui, sans-serif; max-width: 34rem; margin: 3rem auto; padding: 0 1rem; line-height: 1.5">
+<h1>Please send it again</h1>
+<p>Your browser has been checked. Nothing has been sent yet.</p>
+<p><a href="${escapeAttr(back)}" onclick="return again(this)">Go back to the form</a> and press the button again.</p>
+<script>
+function again(link) {
+  var checks = 0;
+  try { checks = Number(sessionStorage.getItem("elah_check")) || 0; sessionStorage.removeItem("elah_check"); } catch (e) {}
+  history.go(-1 - checks);  // past the check's own pages, to the form as it was left
+  setTimeout(function () { location.href = link.href; }, 1500);
+  return false;
+}
+</script></body></html>`;
 }
 
 /** The agent family a request names itself as, or null (a search engine's name counts for nothing, either way). */
