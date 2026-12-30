@@ -4,15 +4,16 @@ name = "elah"
 main = "src/index.js"
 compatibility_date = "2026-10-01"
 
+# Run the Worker in front of your whole site: take the "#" off and use your own domain.
+# (Keep this line above [vars]: below it, Cloudflare reads it as a variable and adds no route.)
+# routes = [{ pattern = "yourshop.example/*", zone_name = "yourshop.example" }]
+
 [vars]
 # The ELAH gate. Leave as is unless ELAH tells you otherwise.
 ELAH_GATE_URL = "https://gate.elahsecurity.com"
-# Your site id, from ELAH.
+# Your site id, from ELAH. Using an install token (the ELAH_TOKEN secret) instead? Delete this line: it wins over the token.
 ELAH_SITE_ID = "your-site-id"
 # Optional: mark the buttons where a visitor makes a decision (name = CSS selector).
 # ELAH_DECISIONS = '{"pay": "form[action*=checkout] button[type=submit]"}'
 # Optional: how long to wait for the gate, in milliseconds.
 # ELAH_GATE_TIMEOUT_MS = "10000"
-
-# Run the Worker in front of your whole site (replace with your own domain).
-# routes = [{ pattern = "yourshop.example/*", zone_name = "yourshop.example" }]

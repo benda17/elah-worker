@@ -89,7 +89,7 @@ const PREFIX = "/elah";
 // 18: thin shell: ELAH_TOKEN (elahtk1.) replaces the site id and proxy key, and the dashboard's signed config (points, enforce,
 //     GET {gate}/v1/config/{site}, Ed25519 verified against a pinned key) is cached and fails open.
 // 25: a request this Worker turned away, reported through the gate, says so (entrance=blocked).
-const WORKER_VERSION = 34;
+const WORKER_VERSION = 35;
 export const GATE_COOKIES = ["elah_gate", "elah_obs"];
 // The only visitor headers the gate gets, besides the x-elah-* ones below (same as Naviyahu's elah_proxy).
 // Signature headers carry a signed agent's identity (Web Bot Auth); the gate verifies them.
@@ -2571,11 +2571,27 @@ async function logHold(request, env, at) {
   } catch { return false; }
 }
 
+// A payment provider's server runs no page, so at a guarded step its call is refused: say so once per address, as the
+// shop would otherwise only see payments stop being confirmed. Saying it changes nothing for the caller.
+const SERVER_CALL = /web[-_]?hooks?|callback|notify|notification|(?<![a-z])ipn(?![a-z])/i;
+const warnedCalls = new Set();
+
+function warnServerCall(request) {
+  const path = new URL(request.url).pathname.slice(0, 200);
+  if (["GET", "HEAD", "OPTIONS"].includes(request.method) || !SERVER_CALL.test(path) || warnedCalls.has(path) || warnedCalls.size >= 50) return;
+  warnedCalls.add(path);
+  console.warn(`ELAH refused a ${request.method} to ${path} that carried nothing from your page. If a payment provider calls that `
+    + `address, its calls are failing: list "webhook": "${request.method} ${path}" FIRST in your decision points, before any rule `
+    + "ending in * that covers it. Only do that for an address that does nothing but receive those calls and checks the "
+    + "provider's signature.");
+}
+
 /** At a decision point (or several it may be): null to let the request through, or the response that holds it. */
 export async function enforce(request, url, env, at, ctx) {
   const note = {};
   let held = await decideAt(request, url, env, at, note);
   if (!held && note.noPage) reportLead(ctx, env, request, stepLead(request));
+  if (held && note.noPage) warnServerCall(request);
   if (held && note.action) {
     // Only the page a person is shown carries a reference; a redirect (to the screening, or ELAH_CONFIRM_URL) has none.
     if (held.status === 403 && env.ELAH_PROXY_KEY && env.ELAH_GATE_URL && env.ELAH_SITE_ID) {
